@@ -952,6 +952,7 @@ struct UiState<'a> {
     hidden_cols: &'a std::collections::HashSet<String>,
     color_costs: bool,
     show_header: bool,
+    settings_warning: Option<&'a str>,
 }
 
 struct ProjectBrowserUiState<'a> {
@@ -1041,12 +1042,14 @@ const APPS_COL_MAX_WIDTH: usize = 32;
 const MODELS_COL_MIN_WIDTH: usize = 6;
 const MODELS_COL_MAX_WIDTH: usize = 48;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_tui(
     stats_receiver: watch::Receiver<MultiAnalyzerStatsView>,
     format_options: &NumberFormatOptions,
     tui_config: TuiConfig,
     upload_status: Arc<Mutex<UploadStatus>>,
     update_status: Arc<Mutex<crate::version_check::UpdateStatus>>,
+    settings_warning: Option<String>,
     file_watcher: FileWatcher,
     mut stats_manager: RealtimeStatsManager,
 ) -> Result<()> {
@@ -1084,6 +1087,7 @@ pub fn run_tui(
             &mut stats_view_mode,
             upload_status,
             update_status,
+            settings_warning,
             file_watcher,
             watcher_tx,
         ))
@@ -1106,6 +1110,7 @@ async fn run_app(
     stats_view_mode: &mut StatsViewMode,
     upload_status: Arc<Mutex<UploadStatus>>,
     update_status: Arc<Mutex<crate::version_check::UpdateStatus>>,
+    settings_warning: Option<String>,
     file_watcher: FileWatcher,
     watcher_tx: mpsc::UnboundedSender<WatcherEvent>,
 ) -> Result<()> {
@@ -1309,6 +1314,7 @@ async fn run_app(
                     hidden_cols: &hidden_cols,
                     color_costs,
                     show_header,
+                    settings_warning: settings_warning.as_deref(),
                 };
                 draw_ui(
                     frame,
@@ -2005,18 +2011,43 @@ fn draw_ui(
     // Check if we have an error to determine help area height
     let has_error = matches!(*upload_status.lock(), UploadStatus::Failed(_));
 
-    // Check if update is available
-    let show_update_banner = matches!(
-        *update_status.lock(),
-        crate::version_check::UpdateStatus::Available { .. }
-    );
+    // Banner lines: update notice and/or the Claude Code retention warning.
+    // Each notice is word-wrapped to the terminal width so the banner chunk
+    // can be sized from the real row count; a notice that fits keeps one row.
+    let mut notices: Vec<(String, Style)> = Vec::new();
+    if let crate::version_check::UpdateStatus::Available { latest, current } =
+        &*update_status.lock()
+    {
+        notices.push((
+            format!("New version available: {current} -> {latest} (press 'u' to dismiss)"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(warning) = ui_state.settings_warning {
+        notices.push((
+            format!("Warning: {warning}"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    let banner_width = usize::from(frame.area().width).saturating_sub(1);
+    let banner_lines: Vec<Line> = notices
+        .into_iter()
+        .flat_map(|(text, style)| {
+            wrap_banner_text(&text, banner_width)
+                .into_iter()
+                .map(move |row| Line::styled(format!(" {row}"), style))
+        })
+        .collect();
+    let show_banner = !banner_lines.is_empty();
 
     // Adjust layout based on whether we have data and update banner
     let (chunks, chunk_offset) = if has_data {
-        if show_update_banner {
+        if show_banner {
             let mut constraints = vec![
                 Constraint::Length(if ui_state.show_header { 3 } else { 0 }), // Header
-                Constraint::Length(1),                                        // Update banner
+                Constraint::Length(banner_lines.len() as u16),                // Banner(s)
                 Constraint::Length(1),                                        // Tabs
                 Constraint::Min(3),                                           // Main table
             ];
@@ -2043,6 +2074,17 @@ fn draw_ui(
                 0, // No offset
             )
         }
+    } else if show_banner {
+        (
+            Layout::vertical([
+                Constraint::Length(if ui_state.show_header { 3 } else { 0 }), // Header
+                Constraint::Length(banner_lines.len() as u16),                // Banner(s)
+                Constraint::Min(3),                                           // No-data message
+                Constraint::Length(1),                                        // Help text
+            ])
+            .split(frame.area()),
+            1, // Offset for banner
+        )
     } else {
         (
             Layout::vertical([
@@ -2051,7 +2093,7 @@ fn draw_ui(
                 Constraint::Length(1),                                        // Help text
             ])
             .split(frame.area()),
-            0, // No offset (no banner in no-data view)
+            0, // No offset
         )
     };
 
@@ -2072,21 +2114,9 @@ fn draw_ui(
     ]));
     frame.render_widget(header, chunks[0]);
 
-    // Update banner (if showing)
-    if show_update_banner {
-        let status = update_status.lock();
-        if let crate::version_check::UpdateStatus::Available { latest, current } = &*status {
-            let banner = Paragraph::new(format!(
-                " New version available: {} -> {} (press 'u' to dismiss)",
-                current, latest
-            ))
-            .style(
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            );
-            frame.render_widget(banner, chunks[1]);
-        }
+    // Banner(s) (if showing)
+    if show_banner {
+        frame.render_widget(Paragraph::new(banner_lines), chunks[1]);
     }
 
     if has_data {
@@ -2310,12 +2340,12 @@ fn draw_ui(
             "You don't have any agentic development tool data.  Once you start using Claude Code / Codex CLI / Gemini CLI / Qwen Code / Cline / Roo Code / Kilo Code / GitHub Copilot / GitHub Copilot CLI / OpenCode / Pi Agent, you'll see some data here.",
             Style::default().add_modifier(Modifier::DIM),
         ));
-        frame.render_widget(no_data_message, chunks[1]);
+        frame.render_widget(no_data_message, chunks[1 + chunk_offset]);
 
         // Help text for no-data view
         let help =
             Paragraph::new("Press q to quit").style(Style::default().add_modifier(Modifier::DIM));
-        frame.render_widget(help, chunks[2]);
+        frame.render_widget(help, chunks[2 + chunk_offset]);
     }
 }
 
@@ -2551,6 +2581,37 @@ fn split_terminal_text(text: &str, width: usize) -> Vec<String> {
     }
 
     if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Word-wrap a banner notice to `width` columns, hard-wrapping only words
+/// wider than the line. Always returns at least one row.
+fn wrap_banner_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+
+    for word in text.split(' ') {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if terminal_text_width(&candidate) <= width {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        let mut word_lines = split_terminal_text(word, width);
+        current = word_lines.pop().unwrap_or_default();
+        lines.extend(word_lines);
+    }
+
+    if !current.is_empty() || lines.is_empty() {
         lines.push(current);
     }
     lines
