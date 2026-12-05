@@ -1696,4 +1696,19 @@ fn settings_warning_is_shown_in_project_browser() {
     assert!(screen.contains("usage history."), "{screen}");
     // The project list renders below the banner rather than over it.
     assert!(screen.contains("No matching projects found"), "{screen}");
+
+    // The banner says "press 'u' to dismiss", so plain `u` must work here,
+    // while filter editing keeps `u` literal and Ctrl+U clears the filter.
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let plain_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE);
+    let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    assert!(crate::tui::dismisses_update_notice(
+        &plain_u, false, true, false
+    ));
+    assert!(!crate::tui::dismisses_update_notice(
+        &plain_u, false, true, true
+    ));
+    assert!(!crate::tui::dismisses_update_notice(
+        &ctrl_u, false, true, false
+    ));
 }

@@ -14,7 +14,7 @@ use crate::utils::{
 use crate::watcher::{FileWatcher, RealtimeStatsManager, WatcherEvent};
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate};
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::style::{Print, ResetColor, SetForegroundColor};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -1368,10 +1368,12 @@ async fn run_app(
             }
 
             // Handle update notification dismissal
-            if !model_filter_active
-                && !project_browser_active
-                && matches!(key.code, KeyCode::Char('u'))
-            {
+            if dismisses_update_notice(
+                &key,
+                model_filter_active,
+                project_browser_active,
+                project_filter_active,
+            ) {
                 let mut status = update_status.lock();
                 if matches!(
                     *status,
@@ -2571,6 +2573,21 @@ fn split_terminal_text(text: &str, width: usize) -> Vec<String> {
         lines.push(current);
     }
     lines
+}
+
+/// Whether a key press dismisses the update notice. Plain `u` works in the
+/// main view and the project browser; while a filter is being edited `u` is
+/// literal text, and in the project browser Ctrl+U clears the filter instead.
+fn dismisses_update_notice(
+    key: &KeyEvent,
+    model_filter_active: bool,
+    project_browser_active: bool,
+    project_filter_active: bool,
+) -> bool {
+    matches!(key.code, KeyCode::Char('u'))
+        && !model_filter_active
+        && !project_filter_active
+        && !(project_browser_active && key.modifiers.contains(KeyModifiers::CONTROL))
 }
 
 /// Banner lines: update notice and/or the Claude Code retention warning.
