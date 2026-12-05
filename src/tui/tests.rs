@@ -1556,3 +1556,89 @@ fn test_tui_stats_accumulation_with_multiple_analyzers() {
     assert_eq!(dst.tool_calls, 6);
     assert!((dst.cost() - 0.03).abs() < 0.01);
 }
+
+const LONG_SETTINGS_WARNING: &str = "Claude Code deletes conversations older than cleanupPeriodDays, so Splitrail loses them too. cleanupPeriodDays is 30; set it to at least 365 in /home/me/.claude/settings.json to keep your usage history.";
+
+fn render_main_view(
+    display_stats: &[crate::types::SharedAnalyzerView],
+    settings_warning: Option<&str>,
+) -> Vec<String> {
+    let mut table_states = vec![TableState::default(); display_stats.len()];
+    let mut window_offsets = vec![0; display_stats.len()];
+    let mut period_filters = vec![None; display_stats.len()];
+    let hidden_cols = HashSet::new();
+    let mut ui_state = crate::tui::UiState {
+        table_states: &mut table_states,
+        _scroll_offset: 0,
+        selected_tab: 0,
+        aggregate_view_mode: AggregateViewMode::Daily,
+        stats_view_mode: crate::tui::StatsViewMode::Aggregate,
+        session_window_offsets: &mut window_offsets,
+        session_period_filters: &mut period_filters,
+        date_jump_active: false,
+        date_jump_buffer: "",
+        model_filter_active: false,
+        model_filter: "",
+        model_usage_share_metric: ModelUsageShareMetric::Tokens,
+        project_name: None,
+        sort_reversed: false,
+        hide_empty_periods: false,
+        show_totals: false,
+        quit_pending: false,
+        accent: Color::Cyan,
+        hidden_cols: &hidden_cols,
+        color_costs: false,
+        show_header: true,
+        settings_warning,
+    };
+    let upload_status = Arc::new(parking_lot::Mutex::new(crate::tui::UploadStatus::None));
+    let update_status = Arc::new(parking_lot::Mutex::new(
+        crate::version_check::UpdateStatus::Available {
+            latest: "9.9.9".to_string(),
+            current: "1.0.0".to_string(),
+        },
+    ));
+    let format_options = crate::utils::NumberFormatOptions {
+        use_comma: false,
+        use_human: false,
+        locale: "en".to_string(),
+        currency_symbol: "$".to_string(),
+        cost_decimal_places: 2,
+        decimal_places: 2,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::tui::draw_ui(
+                frame,
+                display_stats,
+                &format_options,
+                &mut ui_state,
+                upload_status.clone(),
+                update_status.clone(),
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[test]
+fn settings_warning_wraps_and_is_not_overwritten_in_no_data_view() {
+    let rows = render_main_view(&[], Some(LONG_SETTINGS_WARNING));
+    let screen = rows.join("\n");
+    // Update notice fits in 80 columns, so it keeps a single row.
+    assert!(rows[3].contains("New version available: 1.0.0 -> 9.9.9"));
+    assert!(rows[4].contains("Warning: Claude Code deletes"));
+    // The tail of the warning is wrapped onto later rows instead of clipped.
+    assert!(screen.contains("settings.json"), "{screen}");
+    assert!(screen.contains("usage history."), "{screen}");
+    // The no-data message renders below the banner rather than over it.
+    assert!(screen.contains("You don't have any agentic"), "{screen}");
+}
