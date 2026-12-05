@@ -328,6 +328,10 @@ pub fn create_analyzer_registry() -> AnalyzerRegistry {
 }
 
 async fn run_default(format_options: utils::NumberFormatOptions) {
+    if let Some(warning) = ClaudeCodeAnalyzer::settings_warning() {
+        eprintln!("{warning}");
+    }
+
     let registry = create_analyzer_registry();
 
     // Create file watcher

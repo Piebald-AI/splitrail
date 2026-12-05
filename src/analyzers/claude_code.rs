@@ -47,6 +47,36 @@ pub(crate) fn claude_projects_dir(
         .map(|config_dir| config_dir.join("projects"))
 }
 
+/// Claude Code deletes transcripts older than `cleanupPeriodDays` (30 by default),
+/// which takes that history out of Splitrail's stats too.
+const RECOMMENDED_CLEANUP_PERIOD_DAYS: u64 = 365;
+
+/// Returns a warning when the Claude Code settings file at `settings_path` leaves
+/// `cleanupPeriodDays` unset or below [`RECOMMENDED_CLEANUP_PERIOD_DAYS`].
+pub(crate) fn cleanup_period_warning(settings_path: &Path) -> Option<String> {
+    let days = match std::fs::read(settings_path) {
+        Ok(mut bytes) => {
+            // A settings file we can't parse tells us nothing, so don't guess.
+            let settings = simd_json::to_owned_value(&mut bytes).ok()?;
+            settings.get("cleanupPeriodDays").and_then(|v| v.as_u64())
+        }
+        Err(_) => None,
+    };
+    if days.is_some_and(|days| days >= RECOMMENDED_CLEANUP_PERIOD_DAYS) {
+        return None;
+    }
+    let current = match days {
+        Some(days) => format!("cleanupPeriodDays is {days}"),
+        None => "cleanupPeriodDays is not set (default 30)".to_string(),
+    };
+    Some(format!(
+        "Warning: Claude Code deletes conversations older than cleanupPeriodDays, and \
+         Splitrail can't count deleted conversations. {current}; set it to at least \
+         {RECOMMENDED_CLEANUP_PERIOD_DAYS} in {} to keep your usage history.",
+        settings_path.display()
+    ))
+}
+
 pub struct ClaudeCodeAnalyzer {
     discovery_was_complete: AtomicBool,
 }
@@ -64,6 +94,12 @@ impl ClaudeCodeAnalyzer {
         let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
         let home_dir = dirs::home_dir();
         claude_projects_dir(config_dir.as_deref(), home_dir.as_deref())
+    }
+
+    /// See [`cleanup_period_warning`]; silent for users without Claude Code data.
+    pub fn settings_warning() -> Option<String> {
+        let projects_dir = Self::data_dir().filter(|dir| dir.is_dir())?;
+        cleanup_period_warning(&projects_dir.parent()?.join("settings.json"))
     }
 
     pub(crate) fn discover_sources_in(&self, projects_dir: &Path) -> Vec<DataSource> {
