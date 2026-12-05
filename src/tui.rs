@@ -952,6 +952,7 @@ struct UiState<'a> {
     hidden_cols: &'a std::collections::HashSet<String>,
     color_costs: bool,
     show_header: bool,
+    settings_warning: Option<&'a str>,
 }
 
 struct ProjectBrowserUiState<'a> {
@@ -1041,12 +1042,14 @@ const APPS_COL_MAX_WIDTH: usize = 32;
 const MODELS_COL_MIN_WIDTH: usize = 6;
 const MODELS_COL_MAX_WIDTH: usize = 48;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_tui(
     stats_receiver: watch::Receiver<MultiAnalyzerStatsView>,
     format_options: &NumberFormatOptions,
     tui_config: TuiConfig,
     upload_status: Arc<Mutex<UploadStatus>>,
     update_status: Arc<Mutex<crate::version_check::UpdateStatus>>,
+    settings_warning: Option<String>,
     file_watcher: FileWatcher,
     mut stats_manager: RealtimeStatsManager,
 ) -> Result<()> {
@@ -1084,6 +1087,7 @@ pub fn run_tui(
             &mut stats_view_mode,
             upload_status,
             update_status,
+            settings_warning,
             file_watcher,
             watcher_tx,
         ))
@@ -1106,6 +1110,7 @@ async fn run_app(
     stats_view_mode: &mut StatsViewMode,
     upload_status: Arc<Mutex<UploadStatus>>,
     update_status: Arc<Mutex<crate::version_check::UpdateStatus>>,
+    settings_warning: Option<String>,
     file_watcher: FileWatcher,
     watcher_tx: mpsc::UnboundedSender<WatcherEvent>,
 ) -> Result<()> {
@@ -1309,6 +1314,7 @@ async fn run_app(
                     hidden_cols: &hidden_cols,
                     color_costs,
                     show_header,
+                    settings_warning: settings_warning.as_deref(),
                 };
                 draw_ui(
                     frame,
@@ -2005,18 +2011,32 @@ fn draw_ui(
     // Check if we have an error to determine help area height
     let has_error = matches!(*upload_status.lock(), UploadStatus::Failed(_));
 
-    // Check if update is available
-    let show_update_banner = matches!(
-        *update_status.lock(),
-        crate::version_check::UpdateStatus::Available { .. }
-    );
+    // Banner lines: update notice and/or the Claude Code retention warning
+    let mut banner_lines: Vec<Line> = Vec::new();
+    if let crate::version_check::UpdateStatus::Available { latest, current } =
+        &*update_status.lock()
+    {
+        banner_lines.push(Line::styled(
+            format!(" New version available: {current} -> {latest} (press 'u' to dismiss)"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(warning) = ui_state.settings_warning {
+        banner_lines.push(Line::styled(
+            format!(" Warning: {warning}"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    let show_banner = !banner_lines.is_empty();
 
     // Adjust layout based on whether we have data and update banner
     let (chunks, chunk_offset) = if has_data {
-        if show_update_banner {
+        if show_banner {
             let mut constraints = vec![
                 Constraint::Length(if ui_state.show_header { 3 } else { 0 }), // Header
-                Constraint::Length(1),                                        // Update banner
+                Constraint::Length(banner_lines.len() as u16),                // Banner(s)
                 Constraint::Length(1),                                        // Tabs
                 Constraint::Min(3),                                           // Main table
             ];
@@ -2072,21 +2092,9 @@ fn draw_ui(
     ]));
     frame.render_widget(header, chunks[0]);
 
-    // Update banner (if showing)
-    if show_update_banner {
-        let status = update_status.lock();
-        if let crate::version_check::UpdateStatus::Available { latest, current } = &*status {
-            let banner = Paragraph::new(format!(
-                " New version available: {} -> {} (press 'u' to dismiss)",
-                current, latest
-            ))
-            .style(
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            );
-            frame.render_widget(banner, chunks[1]);
-        }
+    // Banner(s) (if showing)
+    if show_banner {
+        frame.render_widget(Paragraph::new(banner_lines), chunks[1]);
     }
 
     if has_data {

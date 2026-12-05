@@ -351,6 +351,11 @@ fn test_cleanup_period_warning_flags_short_or_missing_retention() {
     // Unparseable settings: don't guess.
     std::fs::write(&settings, "{not json").unwrap();
     assert_eq!(cleanup_period_warning(&settings), None);
+
+    // Not a regular file: skip rather than risk a blocking read.
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    assert_eq!(cleanup_period_warning(&settings), None);
 }
 
 #[test]
