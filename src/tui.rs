@@ -962,6 +962,7 @@ struct ProjectBrowserUiState<'a> {
     accent: Color,
     show_header: bool,
     quit_pending: bool,
+    settings_warning: Option<&'a str>,
 }
 
 /// Build the tab data shown in the TUI, prepending a synthetic "All Tools"
@@ -1280,12 +1281,14 @@ async fn run_app(
                         accent,
                         show_header,
                         quit_pending,
+                        settings_warning: settings_warning.as_deref(),
                     };
                     draw_project_browser(
                         frame,
                         &visible_projects,
                         format_options,
                         &mut project_ui_state,
+                        &update_status.lock(),
                     );
                     return;
                 }
@@ -2011,35 +2014,11 @@ fn draw_ui(
     // Check if we have an error to determine help area height
     let has_error = matches!(*upload_status.lock(), UploadStatus::Failed(_));
 
-    // Banner lines: update notice and/or the Claude Code retention warning.
-    // Each notice is word-wrapped to the terminal width so the banner chunk
-    // can be sized from the real row count; a notice that fits keeps one row.
-    let mut notices: Vec<(String, Style)> = Vec::new();
-    if let crate::version_check::UpdateStatus::Available { latest, current } =
-        &*update_status.lock()
-    {
-        notices.push((
-            format!("New version available: {current} -> {latest} (press 'u' to dismiss)"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if let Some(warning) = ui_state.settings_warning {
-        notices.push((
-            format!("Warning: {warning}"),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    let banner_width = usize::from(frame.area().width).saturating_sub(1);
-    let banner_lines: Vec<Line> = notices
-        .into_iter()
-        .flat_map(|(text, style)| {
-            wrap_banner_text(&text, banner_width)
-                .into_iter()
-                .map(move |row| Line::styled(format!(" {row}"), style))
-        })
-        .collect();
+    let banner_lines = build_banner_lines(
+        frame.area().width,
+        &update_status.lock(),
+        ui_state.settings_warning,
+    );
     let show_banner = !banner_lines.is_empty();
 
     // Adjust layout based on whether we have data and update banner
@@ -2354,9 +2333,13 @@ fn draw_project_browser(
     projects: &[ProjectSummary],
     format_options: &NumberFormatOptions,
     ui_state: &mut ProjectBrowserUiState,
+    update_status: &crate::version_check::UpdateStatus,
 ) {
+    let banner_lines =
+        build_banner_lines(frame.area().width, update_status, ui_state.settings_warning);
     let chunks = Layout::vertical([
         Constraint::Length(if ui_state.show_header { 3 } else { 0 }),
+        Constraint::Length(banner_lines.len() as u16),
         Constraint::Min(3),
         Constraint::Length(2),
     ])
@@ -2382,11 +2365,15 @@ fn draw_project_browser(
         );
     }
 
+    if !banner_lines.is_empty() {
+        frame.render_widget(Paragraph::new(banner_lines), chunks[1]);
+    }
+
     if projects.is_empty() {
         frame.render_widget(
             Paragraph::new("No matching projects found")
                 .style(Style::default().add_modifier(Modifier::DIM)),
-            chunks[1],
+            chunks[2],
         );
     } else {
         let rows = projects.iter().map(|project| {
@@ -2431,7 +2418,7 @@ fn draw_project_browser(
         .header(header)
         .highlight_symbol("→ ")
         .row_highlight_style(Style::default().fg(Color::Black).bg(ui_state.accent));
-        frame.render_stateful_widget(table, chunks[1], ui_state.table_state);
+        frame.render_stateful_widget(table, chunks[2], ui_state.table_state);
     }
 
     let help = if ui_state.filter_active {
@@ -2454,7 +2441,7 @@ fn draw_project_browser(
         Paragraph::new(help)
             .style(Style::default().add_modifier(Modifier::DIM))
             .wrap(ratatui::widgets::Wrap { trim: true }),
-        chunks[2],
+        chunks[3],
     );
 }
 
@@ -2584,6 +2571,40 @@ fn split_terminal_text(text: &str, width: usize) -> Vec<String> {
         lines.push(current);
     }
     lines
+}
+
+/// Banner lines: update notice and/or the Claude Code retention warning.
+/// Each notice is word-wrapped to the terminal width so the banner chunk
+/// can be sized from the real row count; a notice that fits keeps one row.
+fn build_banner_lines(
+    width: u16,
+    update_status: &crate::version_check::UpdateStatus,
+    settings_warning: Option<&str>,
+) -> Vec<Line<'static>> {
+    let mut notices: Vec<(String, Style)> = Vec::new();
+    if let crate::version_check::UpdateStatus::Available { latest, current } = update_status {
+        notices.push((
+            format!("New version available: {current} -> {latest} (press 'u' to dismiss)"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(warning) = settings_warning {
+        notices.push((
+            format!("Warning: {warning}"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    let banner_width = usize::from(width).saturating_sub(1);
+    notices
+        .into_iter()
+        .flat_map(|(text, style)| {
+            wrap_banner_text(&text, banner_width)
+                .into_iter()
+                .map(move |row| Line::styled(format!(" {row}"), style))
+        })
+        .collect()
 }
 
 /// Word-wrap a banner notice to `width` columns, hard-wrapping only words

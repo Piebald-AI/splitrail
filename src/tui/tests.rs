@@ -1642,3 +1642,58 @@ fn settings_warning_wraps_and_is_not_overwritten_in_no_data_view() {
     // The no-data message renders below the banner rather than over it.
     assert!(screen.contains("You don't have any agentic"), "{screen}");
 }
+
+#[test]
+fn settings_warning_is_shown_in_project_browser() {
+    let mut table_state = TableState::default();
+    let mut ui_state = crate::tui::ProjectBrowserUiState {
+        table_state: &mut table_state,
+        filter: "",
+        filter_active: false,
+        accent: Color::Cyan,
+        show_header: true,
+        quit_pending: false,
+        settings_warning: Some(LONG_SETTINGS_WARNING),
+    };
+    let update_status = crate::version_check::UpdateStatus::Available {
+        latest: "9.9.9".to_string(),
+        current: "1.0.0".to_string(),
+    };
+    let format_options = crate::utils::NumberFormatOptions {
+        use_comma: false,
+        use_human: false,
+        locale: "en".to_string(),
+        currency_symbol: "$".to_string(),
+        cost_decimal_places: 2,
+        decimal_places: 2,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::tui::draw_project_browser(
+                frame,
+                &[],
+                &format_options,
+                &mut ui_state,
+                &update_status,
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let screen = rows.join("\n");
+    assert!(
+        rows[3].contains("New version available: 1.0.0 -> 9.9.9"),
+        "{screen}"
+    );
+    assert!(rows[4].contains("Warning: Claude Code deletes"), "{screen}");
+    assert!(screen.contains("usage history."), "{screen}");
+    // The project list renders below the banner rather than over it.
+    assert!(screen.contains("No matching projects found"), "{screen}");
+}
