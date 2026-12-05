@@ -2359,24 +2359,18 @@ fn populate_defaults(
         },
         false
     );
-    // Source: the model catalog shipped inside Claude Code 2.1.284, which
-    // prices `claude-sonnet-5-5` as `tier_2_10` and defines that tier as
-    // `{input: 2, output: 10, cache_write_5m: 2.5, cache_write_1h: 4,
-    // cache_read: 0.2}` -- the same named tier, and therefore the same rates,
-    // Claude Code assigns to Sonnet 5. Sonnet 5.5 is not on the Anthropic
-    // pricing page yet, so the section source above does not cover it; move
-    // this entry under the section source once the public page lists it.
+    // Sonnet 5.5 shares Sonnet 5's input, output and write rates, but its
+    // cache reads cost $0.10: the pricing page lists a 0.05x cache-hit
+    // multiplier for it (and Opus 5.5) instead of the usual 0.1x, so don't
+    // derive the read rate from input or copy Sonnet 5's $0.20.
     //
-    // It is deliberately a separate model rather than an alias of Sonnet 5:
-    // the two share a rate card today, but they are distinct vendor models
-    // whose prices can diverge independently (Sonnet 5 has already had a
-    // scheduled price change cancelled), and usage reports should keep them
-    // apart.
+    // It's a separate model rather than an alias of Sonnet 5 because the two
+    // are distinct vendor models whose prices already differ, and usage
+    // reports should keep them apart.
     //
-    // No fast-mode (`ServiceTier::Priority`) card is added. Claude Code's
-    // `speed: "fast"` price switch only names Opus 5.5, Opus 5/4.8, and Opus
-    // 4.6/4.7, and the Sonnet 5.5 catalog entry lacks the `fast_mode`
-    // capability, so Priority correctly falls back to these standard rates.
+    // No fast-mode (`ServiceTier::Priority`) card is added: the pricing page
+    // offers fast mode only on Fable 5.2, Mythos 5.2, Opus 5.5 and Opus 5, so
+    // Priority falls back to these standard rates.
     add_model!(
         "claude-sonnet-5-5",
         PricingStructure::Flat {
@@ -2389,21 +2383,13 @@ fn populate_defaults(
         // source has already discarded by the time pricing runs.
         CachingSupport::Anthropic {
             cache_write_per_1m: 2.5,
-            cache_read_per_1m: 0.2
+            cache_read_per_1m: 0.1
         },
         false
     );
-    // Source: the model catalog shipped inside Claude Code 2.1.280, which
-    // prices `claude-opus-5-5` as `tier_4_20_cache_read_0_20` and defines that
-    // tier as `{input: 4, output: 20, cache_write_5m: 5, cache_write_1h: 8,
-    // cache_read: 0.2}`. Opus 5.5 is not on the Anthropic pricing page yet, so
-    // the section source above does not cover it; move this entry under the
-    // section source once the public page lists it.
-    //
-    // Note the cache-read rate is 1/20th of input rather than Anthropic's usual
-    // 1/10th. That is exactly why the vendor tier carries its own name instead
-    // of reusing a plain `tier_4_20`; do not "correct" it to 0.4 by
-    // pattern-matching the other Claude entries in this file.
+    // The cache-read rate is 1/20th of input rather than Anthropic's usual
+    // 1/10th (the pricing page's 0.05x multiplier); don't "correct" it to 0.4
+    // by pattern-matching the other Claude entries in this file.
     add_model!(
         "claude-opus-5-5",
         PricingStructure::Flat {
@@ -2420,8 +2406,10 @@ fn populate_defaults(
         },
         false
     );
-    // Source: the same Claude Code 2.1.280 catalog, which carries a separate
-    // rate card per model for Anthropic's `speed: "fast"` request option.
+    // Source: the model catalog shipped inside Claude Code 2.1.280, which
+    // carries a separate rate card per model for Anthropic's `speed: "fast"`
+    // request option. The pricing page confirms the Opus 5.5 ($8/$40) and
+    // Opus 5 ($10/$50) cards; it doesn't list fast mode for Opus 4.6-4.8.
     // Splitrail models that option as `ServiceTier::Priority` because that is
     // what the Piebald analyzer resolves a `"fast"` service-tier label to.
     //
@@ -2656,17 +2644,9 @@ fn populate_defaults(
         },
         false
     );
-    // Source: the model catalog shipped inside Claude Code 2.1.293, which
-    // prices `claude-haiku-5-5` as `haiku_55`: `{input: 0.1, output: 0.5,
-    // cache_write_5m: 0.125, cache_write_1h: 0.2, cache_read: 0.01,
-    // long_prompt: {above_prompt_tokens: 100000, input: 0.5, output: 2.5,
-    // cache_write_5m: 0.625, cache_write_1h: 1, cache_read: 0.05}}`. Haiku 5.5
-    // is not on the Anthropic pricing page yet, so the section source above
-    // does not cover it; move this entry under it once the page lists it.
-    //
-    // Haiku 5.5 is the first Claude model with a long-prompt bracket, and the
-    // public page's "4.6 and later bill the full 1M context at standard rates"
-    // note does not describe it. Claude Code picks the bracket once per request:
+    // Haiku 5.5 is the first Claude model with a long-prompt bracket: the
+    // pricing page bills prompts over 100,000 tokens (cache reads and writes
+    // included) at 5x every rate. Claude Code picks the bracket once per request:
     // when `input + cache_read + cache_creation` exceeds 100K, every token
     // category in that request (output included) is billed at the 5x rate.
     // That is the same whole-request tier selection used for GPT-6 (one
@@ -5632,10 +5612,11 @@ mod tests {
         approx_eq(calculate_input_cost("claude-opus-5-5", 1_000_000), 4.0);
     }
 
-    /// Sonnet 5.5 uses Claude Code's `tier_2_10` card, including the $0.20
-    /// cache read. The Bedrock regional and mantle forms are covered because
-    /// lookup is exact-match, so each one is a separate alias row that could
-    /// silently fall through to "unknown model".
+    /// Sonnet 5.5 bills cache reads at $0.10, half of Sonnet 5's $0.20, so the
+    /// cache check is $2.50 for 1M writes plus $0.10 for 1M reads. The Bedrock
+    /// regional and mantle forms are covered because lookup matches whole
+    /// names only, so each one is a separate alias row that could silently
+    /// fall through to "unknown model".
     #[test]
     fn claude_sonnet_5_5_aliases_map_to_pricing() {
         for model in [
@@ -5653,14 +5634,14 @@ mod tests {
 
             approx_eq(calculate_input_cost(model, 1_000_000), 2.0);
             approx_eq(calculate_output_cost(model, 1_000_000), 10.0);
-            approx_eq(calculate_cache_cost(model, 1_000_000, 1_000_000), 2.7);
+            approx_eq(calculate_cache_cost(model, 1_000_000, 1_000_000), 2.6);
         }
     }
 
-    /// Sonnet 5.5 and Sonnet 5 share a rate card today, which is exactly the
-    /// situation where a mis-keyed alias would go unnoticed by price checks.
-    /// Pin them as distinct registry objects, and pin that Sonnet 5.5 has no
-    /// fast-mode card of its own: Priority must resolve to standard rates.
+    /// Sonnet 5.5 and Sonnet 5 differ only in their cache-read rate, so a
+    /// mis-keyed alias would barely show in price checks. Pin them as distinct
+    /// registry objects, and pin that Sonnet 5.5 has no fast-mode card of its
+    /// own: Priority must resolve to standard rates.
     #[test]
     fn claude_sonnet_5_5_is_distinct_and_has_no_fast_card() {
         let sonnet_5 = get_model_info("claude-sonnet-5").expect("Sonnet 5 should exist");
