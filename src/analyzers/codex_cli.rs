@@ -233,7 +233,7 @@ impl Analyzer for CodexCliAnalyzer {
 
 // CODEX CLI JSONL FILES SCHEMA - NEW WRAPPER FORMAT
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct CodexCliTokenUsage {
     #[serde(default)]
     input_tokens: u64,
@@ -467,6 +467,9 @@ pub(crate) fn parse_codex_cli_jsonl_file(
 
     let mut session_model: Option<SessionModel> = None;
     let mut previous_total_usage: Option<CodexCliTokenUsage> = None;
+    // Skipped repeats still advance the hash index, so the hashes of the
+    // messages after them do not change and are not uploaded twice.
+    let mut skipped_token_counts = 0;
     let mut saw_token_usage = false;
     let mut _turn_context: Option<CodexCliTurnContext> = None;
     let mut current_tool_call_ids: HashSet<String> = HashSet::with_capacity(20);
@@ -663,7 +666,7 @@ pub(crate) fn parse_codex_cli_jsonl_file(
                                     "{}_{}_user_{}",
                                     session_path_str,
                                     wrapper.timestamp.to_rfc3339(),
-                                    entries.len()
+                                    entries.len() + skipped_token_counts
                                 )),
                                 local_hash: None,
                                 conversation_hash: hash_text(&session_path_str),
@@ -702,7 +705,7 @@ pub(crate) fn parse_codex_cli_jsonl_file(
                                     "{}_{}_assistant_{}",
                                     session_path_str,
                                     wrapper.timestamp.to_rfc3339(),
-                                    entries.len()
+                                    entries.len() + skipped_token_counts
                                 )),
                                 local_hash: None,
                                 conversation_hash: hash_text(&session_path_str),
@@ -732,6 +735,15 @@ pub(crate) fn parse_codex_cli_jsonl_file(
                     }
 
                     if let Some(info) = event.info {
+                        // Codex repeats the previous token_count (same cumulative
+                        // total) e.g. around compaction. Its usage was already counted.
+                        if info.total_token_usage.is_some()
+                            && info.total_token_usage == previous_total_usage
+                        {
+                            skipped_token_counts += 1;
+                            continue;
+                        }
+
                         let usage = if let Some(last_usage) = info.last_token_usage.clone() {
                             Some(last_usage)
                         } else {
@@ -778,7 +790,7 @@ pub(crate) fn parse_codex_cli_jsonl_file(
                                     "{}_{}_token_{}",
                                     session_path_str,
                                     wrapper.timestamp.to_rfc3339(),
-                                    entries.len()
+                                    entries.len() + skipped_token_counts
                                 )),
                                 local_hash: None,
                                 conversation_hash: hash_text(&session_path_str),
