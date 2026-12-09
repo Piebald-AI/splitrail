@@ -1558,7 +1558,7 @@ fn test_tui_stats_accumulation_with_multiple_analyzers() {
 }
 
 const SETTINGS_WARNING: &str =
-    "Claude Code cleanupPeriodDays: 30 in user settings.json. Old chats may expire.";
+    "Claude may delete old chats. cleanupPeriodDays: 30 in user settings.json.";
 
 fn render_main_view(
     display_stats: &[crate::types::SharedAnalyzerView],
@@ -1636,6 +1636,9 @@ fn settings_warning_is_visible_with_no_data() {
         assert!(screen.contains("You don't have any agentic"), "{screen}");
         assert!(screen.contains("Press q to quit"), "{screen}");
     }
+    let narrow = render_main_view(&[], Some(SETTINGS_WARNING), (60, 24), true);
+    assert!(narrow.contains("Claude may delete old chats."));
+    assert!(narrow.contains("cleanupPeriodDays: 30"));
 }
 
 #[test]
@@ -1656,9 +1659,13 @@ fn settings_warning_leaves_room_for_the_usage_day() {
         let before = render_main_view(&display, None, viewport, show_header);
         assert!(before.contains("1/1/2025"), "{before}");
         let after = render_main_view(&display, Some(SETTINGS_WARNING), viewport, show_header);
-        assert!(after.contains(SETTINGS_WARNING), "{after}");
+        assert!(after.contains("Claude may delete old chats."), "{after}");
         assert!(after.contains("1/1/2025"), "{after}");
     }
+    let no_header = render_main_view(&display, Some(SETTINGS_WARNING), (80, 24), false);
+    assert!(no_header.contains("Claude may delete old chats."));
+    assert!(no_header.contains("p for projects"));
+    assert!(no_header.contains("f to filter models"));
 }
 
 #[test]

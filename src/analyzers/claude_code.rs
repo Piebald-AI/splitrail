@@ -78,7 +78,7 @@ pub(crate) fn cleanup_period_warning(settings_path: &Path) -> Option<String> {
         },
     };
     Some(format!(
-        "Claude Code cleanupPeriodDays: {status} in user settings.json. Old chats may expire."
+        "Claude may delete old chats. cleanupPeriodDays: {status} in user settings.json."
     ))
 }
 

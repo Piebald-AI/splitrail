@@ -2153,7 +2153,7 @@ fn draw_ui(
             };
 
             // Help text for data view with upload status
-            let help_area = draw_settings_notice(frame, chunks[help_chunk_offset], footer_warning);
+            let help_area = chunks[help_chunk_offset];
 
             // Split help area horizontally: help text on left, upload status on right
             let help_chunks = Layout::horizontal([
@@ -2270,12 +2270,20 @@ fn draw_ui(
             };
             drop(status); // Release lock before rendering
 
+            // The last upload-status row is free when the status fits in one
+            // line. Use it for a short hint without taking a row of shortcuts.
+            let status_fits_on_one_line = !has_error
+                && terminal_text_width(&status_text) <= usize::from(help_chunks[1].width);
+            let hint = footer_warning
+                .filter(|_| status_fits_on_one_line)
+                .map(|_| "Claude may delete old chats.");
+            let status_area = draw_settings_notice(frame, help_chunks[1], hint);
             if !status_text.is_empty() {
                 let status_widget = Paragraph::new(status_text)
                     .style(status_style)
                     .alignment(ratatui::layout::Alignment::Right)
                     .wrap(ratatui::widgets::Wrap { trim: true });
-                frame.render_widget(status_widget, help_chunks[1]);
+                frame.render_widget(status_widget, status_area);
             }
         }
     } else {
@@ -2396,7 +2404,10 @@ fn draw_project_browser(
             ui_state.filter
         )
     };
-    let footer_warning = ui_state.settings_warning.filter(|_| !ui_state.show_header);
+    // The filter controls can already need both rows in a narrow window.
+    let footer_warning = ui_state.settings_warning.filter(|_| {
+        !ui_state.show_header && terminal_text_width(&help) <= usize::from(chunks[2].width)
+    });
     let keys_area = draw_settings_notice(frame, chunks[2], footer_warning);
     frame.render_widget(
         Paragraph::new(help)
