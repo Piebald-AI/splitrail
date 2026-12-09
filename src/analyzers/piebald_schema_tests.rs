@@ -215,6 +215,39 @@ fn additive_schema_keeps_legacy_tools_until_finalization() {
     );
 }
 
+#[test]
+fn minimax_m4_bills_cache_hits_using_the_recorded_protocol() {
+    for schema in [PiebaldSchema::Legacy, PiebaldSchema::TypedParts] {
+        let (_directory, source) = fixture(schema);
+        let conn = Connection::open(&source.path).unwrap();
+        let (table, id, providers) = match schema {
+            PiebaldSchema::Legacy => ("messages", "id",
+                "CREATE TABLE providers (id INTEGER PRIMARY KEY, type TEXT, engine_type TEXT);
+                 INSERT INTO providers VALUES (1, 'openai_custom', 'openai_completions'), (2, 'anthropic_custom', 'anthropic');"),
+            PiebaldSchema::TypedParts => ("message_generations", "message_id",
+                "CREATE TABLE providers (id INTEGER PRIMARY KEY, type TEXT);
+                 CREATE TABLE provider_config (provider_id INTEGER PRIMARY KEY, generic_config TEXT);
+                 INSERT INTO providers VALUES (1, 'generic'), (2, 'generic');
+                 INSERT INTO provider_config VALUES (1, json_object('engine','openai_completions')), (2, json_object('engine','anthropic'));"),
+        };
+        conn.execute_batch(&format!(
+            "{providers}
+             ALTER TABLE {table} ADD COLUMN provider_id INTEGER;
+             UPDATE {table} SET model = 'MiniMax-M4', output_tokens = 0, reasoning_tokens = 0,
+                 cache_read_tokens = 800, cache_write_tokens = 0 WHERE {id} IN (2,3);
+             UPDATE {table} SET provider_id = 1, input_tokens = 1200 WHERE {id} = 2;
+             UPDATE {table} SET provider_id = 2, input_tokens = 400 WHERE {id} = 3;"
+        ))
+        .unwrap();
+        let turns = PiebaldAnalyzer::new().parse_source(&source).unwrap();
+        for turn in &turns[1..=2] {
+            assert_eq!(turn.stats.input_tokens, 400);
+            assert_eq!(turn.stats.cache_read_tokens, 800);
+            assert!((turn.stats.cost - 0.00036).abs() < 1e-12);
+        }
+    }
+}
+
 /// Native KSUIDs for the fixture's legacy integer rows, as `_ksuid_map` records them.
 /// Only shape matters to the analyzer: opaque TEXT keys that differ from the old IDs.
 const KSUID_CHAT: &str = "38MTL3YQHcJ50adIYMEcBPnRkPH";

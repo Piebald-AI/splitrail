@@ -236,6 +236,9 @@ pub enum InputTokenSemantics {
     /// included (OpenAI's `input_tokens`). Split them with
     /// [`split_openai_prompt_tokens`] before pricing.
     IncludesCacheRead,
+    /// The same model can be reached through either protocol. Use the recorded
+    /// provider engine to distinguish total prompt tokens from fresh input.
+    DependsOnProtocol,
 }
 
 /// Complete model information with all pricing details
@@ -457,7 +460,9 @@ fn input_token_semantics_for_model(model_name: &str) -> InputTokenSemantics {
     // way bills every cache hit twice, once as cache read and again as full-price
     // input. The hyphen keeps out the Bedrock id `deepseek.v3.2`, whose input
     // convention hasn't been checked against real rows.
-    if name.starts_with("gpt-") || name.starts_with('o') || name.starts_with("deepseek-") {
+    if name.eq_ignore_ascii_case("minimax-m4") {
+        InputTokenSemantics::DependsOnProtocol
+    } else if name.starts_with("gpt-") || name.starts_with('o') || name.starts_with("deepseek-") {
         InputTokenSemantics::IncludesCacheRead
     } else {
         InputTokenSemantics::ExcludesCache
