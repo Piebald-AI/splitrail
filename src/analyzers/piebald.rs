@@ -157,6 +157,7 @@ struct PiebaldMessage {
     cache_read_tokens: Option<i64>,
     cache_write_tokens: Option<i64>,
     service_tier: Option<String>,
+    openai_protocol: bool,
     created_at: String,
     updated_at: String,
 }
@@ -455,6 +456,41 @@ fn requested_tier_sql(usage: &str, inferred: &str) -> String {
     )
 }
 
+/// The provider recorded on this generation identifies its wire protocol. Older
+/// Piebald releases stored the engine on the provider. Newer ones moved custom
+/// engines into provider_config.generic_config and kept named presets on providers.
+fn openai_protocol_sql(
+    conn: &Connection,
+    usage_table: &str,
+    usage: &str,
+) -> Result<(String, String)> {
+    let (provider_id, preset, legacy_engine, generic_engine): (bool, bool, bool, bool) =
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'provider_id'),
+                    EXISTS(SELECT 1 FROM pragma_table_info('providers') WHERE name = 'type'),
+                    EXISTS(SELECT 1 FROM pragma_table_info('providers') WHERE name = 'engine_type'),
+                    EXISTS(SELECT 1 FROM pragma_table_info('provider_config') WHERE name = 'generic_config')",
+            [usage_table],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    if !provider_id || !preset {
+        return Ok((String::new(), "0".into()));
+    }
+    let mut join = format!("LEFT JOIN providers p ON p.id = {usage}.provider_id");
+    let named = "p.type IN ('openai_api_key', 'openai_login', 'openai_custom', 'openrouter')";
+    let is_openai = if legacy_engine {
+        "p.engine_type IN ('openai', 'openai_completions', 'openai_responses')".into()
+    } else if generic_engine {
+        join.push_str(" LEFT JOIN provider_config pc ON pc.provider_id = p.id");
+        format!("CASE WHEN json_valid(pc.generic_config)
+                      THEN json_extract(pc.generic_config, '$.engine') IN ('openai_completions', 'openai_responses')
+                      ELSE {named} END")
+    } else {
+        named.into()
+    };
+    Ok((join, format!("COALESCE(({is_openai}), 0)")))
+}
+
 /// Query messages using the matching layout, retaining user messages without
 /// generation rows while excluding non-conversational context containers.
 fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<PiebaldMessage>> {
@@ -518,6 +554,11 @@ fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<Piebal
     } else {
         service_tier.to_string()
     };
+    let usage_table = match layout.parts {
+        PiebaldSchema::TypedParts => "message_generations",
+        PiebaldSchema::Legacy => "messages",
+    };
+    let (protocol_join, openai_protocol) = openai_protocol_sql(conn, usage_table, usage)?;
     let (stable_id, legacy_join) = layout.stable_id_sql("messages", "m");
     // Unparented messages are chat or Launchpad drafts, not conversation turns.
     // They could never join a chat below, and excluding them here keeps their
@@ -527,9 +568,10 @@ fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<Piebal
                 {usage}.model, {usage}.input_tokens, {usage}.output_tokens,
                 {usage}.reasoning_tokens, {usage}.cache_read_tokens, {usage}.cache_write_tokens,
                 {service_tier} AS service_tier,
-                m.created_at, m.updated_at
+                m.created_at, m.updated_at, {openai_protocol}
          FROM messages m
          {usage_join}
+         {protocol_join}
          {tier_joins}
          {legacy_join}
          WHERE m.parent_chat_id IS NOT NULL {kind_filter}
@@ -556,6 +598,7 @@ fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<Piebal
                 service_tier: row.get(10)?,
                 created_at: row.get(11)?,
                 updated_at: row.get(12)?,
+                openai_protocol: row.get(13)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -625,10 +668,14 @@ fn parse_service_tier(service_tier: Option<&str>) -> ServiceTier {
     }
 }
 
-fn model_uses_openai_token_semantics(model: Option<&str>) -> bool {
+fn model_uses_openai_token_semantics(model: Option<&str>, openai_protocol: bool) -> bool {
     model
         .and_then(get_model_info)
-        .is_some_and(|info| info.input_token_semantics == InputTokenSemantics::IncludesCacheRead)
+        .is_some_and(|info| match info.input_token_semantics {
+            InputTokenSemantics::IncludesCacheRead => true,
+            InputTokenSemantics::DependsOnProtocol => openai_protocol,
+            InputTokenSemantics::ExcludesCache => false,
+        })
 }
 
 /// Split a Piebald usage row into the buckets the cost calculator bills.
@@ -640,6 +687,7 @@ fn model_uses_openai_token_semantics(model: Option<&str>) -> bool {
 /// report as 0. Callers pass a NULL write count as 0, the same as that zero.
 fn prompt_tokens(
     model: Option<&str>,
+    openai_semantics: bool,
     service_tier: ServiceTier,
     date: DateTime<Utc>,
     input_tokens: u64,
@@ -647,16 +695,14 @@ fn prompt_tokens(
     cache_write_tokens: u64,
 ) -> PromptTokens {
     match model {
-        Some(model) if model_uses_openai_token_semantics(Some(model)) => {
-            split_openai_prompt_tokens(
-                model,
-                service_tier,
-                Some(date),
-                input_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-            )
-        }
+        Some(model) if openai_semantics => split_openai_prompt_tokens(
+            model,
+            service_tier,
+            Some(date),
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        ),
         _ => PromptTokens {
             input: input_tokens,
             cache_write: cache_write_tokens,
@@ -665,8 +711,12 @@ fn prompt_tokens(
     }
 }
 
-fn billable_output_tokens(model: Option<&str>, output_tokens: u64, reasoning_tokens: u64) -> u64 {
-    if model_uses_openai_token_semantics(model) {
+fn billable_output_tokens(
+    openai_semantics: bool,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+) -> u64 {
+    if openai_semantics {
         output_tokens.saturating_add(reasoning_tokens)
     } else {
         output_tokens
@@ -731,8 +781,11 @@ fn convert_messages(
             let output_tokens = msg.output_tokens.unwrap_or(0) as u64;
             let reasoning_tokens = msg.reasoning_tokens.unwrap_or(0) as u64;
             let service_tier = parse_service_tier(msg.service_tier.as_deref());
+            let openai_semantics =
+                model_uses_openai_token_semantics(model_str.as_deref(), msg.openai_protocol);
             let prompt = prompt_tokens(
                 model_str.as_deref(),
+                openai_semantics,
                 service_tier,
                 date,
                 msg.input_tokens.unwrap_or(0) as u64,
@@ -743,7 +796,7 @@ fn convert_messages(
             // Calculate cost using splitrail's model pricing. OpenAI-style reasoning tokens are
             // billed at the output rate, while remaining separate in display stats.
             let billable_output =
-                billable_output_tokens(model_str.as_deref(), output_tokens, reasoning_tokens);
+                billable_output_tokens(openai_semantics, output_tokens, reasoning_tokens);
             let cost = if let Some(ref model) = model_str {
                 calculate_total_cost_for_service_tier_at(
                     model,
@@ -964,6 +1017,7 @@ mod tests {
             cache_read_tokens: Some(0),
             cache_write_tokens: Some(0),
             service_tier: Some("priority".to_string()),
+            openai_protocol: false,
             created_at: "2026-05-01T12:00:00Z".to_string(),
             updated_at: "2026-05-01T12:00:01Z".to_string(),
         }];
@@ -980,15 +1034,12 @@ mod tests {
 
     #[test]
     fn test_billable_output_tokens_includes_openai_reasoning() {
-        assert_eq!(billable_output_tokens(Some("gpt-5.5"), 1_000, 300), 1_300);
+        assert_eq!(billable_output_tokens(true, 1_000, 300), 1_300);
     }
 
     #[test]
     fn test_billable_output_tokens_preserves_anthropic_output() {
-        assert_eq!(
-            billable_output_tokens(Some("claude-sonnet-4-20250514"), 1_000, 300),
-            1_000
-        );
+        assert_eq!(billable_output_tokens(false, 1_000, 300), 1_000);
     }
 
     /// Convert one assistant row and return its stats. `input` is Piebald's
@@ -1021,6 +1072,7 @@ mod tests {
             cache_read_tokens: Some(cache_read),
             cache_write_tokens: cache_write,
             service_tier: None,
+            openai_protocol: false,
             created_at: updated_at.to_string(),
             updated_at: updated_at.to_string(),
         }];
@@ -1034,6 +1086,7 @@ mod tests {
         let date = parse_timestamp("2026-11-09T16:23:49Z").expect("valid timestamp");
         prompt_tokens(
             Some(model),
+            model_uses_openai_token_semantics(Some(model), false),
             ServiceTier::Standard,
             date,
             input,
