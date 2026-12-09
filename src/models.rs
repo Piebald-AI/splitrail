@@ -236,6 +236,9 @@ pub enum InputTokenSemantics {
     /// included (OpenAI's `input_tokens`). Split them with
     /// [`split_openai_prompt_tokens`] before pricing.
     IncludesCacheRead,
+    /// The same model can be reached through either protocol. Use the recorded
+    /// provider engine to distinguish total prompt tokens from fresh input.
+    DependsOnProtocol,
 }
 
 /// Complete model information with all pricing details
@@ -457,7 +460,9 @@ fn input_token_semantics_for_model(model_name: &str) -> InputTokenSemantics {
     // way bills every cache hit twice, once as cache read and again as full-price
     // input. The hyphen keeps out the Bedrock id `deepseek.v3.2`, whose input
     // convention hasn't been checked against real rows.
-    if name.starts_with("gpt-") || name.starts_with('o') || name.starts_with("deepseek-") {
+    if name.eq_ignore_ascii_case("minimax-m4") {
+        InputTokenSemantics::DependsOnProtocol
+    } else if name.starts_with("gpt-") || name.starts_with('o') || name.starts_with("deepseek-") {
         InputTokenSemantics::IncludesCacheRead
     } else {
         InputTokenSemantics::ExcludesCache
@@ -3823,6 +3828,17 @@ fn populate_defaults(
         },
         false
     );
+    add_model!(
+        "minimax-m4",
+        PricingStructure::Flat {
+            input_per_1m: 0.80,
+            output_per_1m: 3.10
+        },
+        CachingSupport::OpenAI {
+            cached_input_per_1m: 0.05
+        },
+        false
+    );
     // MiniMax-M3 is bracketed on input size: at or below 512k tokens the
     // permanent 50% discount applies, above it the undiscounted rates apply.
     add_model!(
@@ -4404,6 +4420,7 @@ fn populate_defaults(
     add_alias!("minimax-m2.5-20260211", "minimax-m2.5");
     add_alias!("minimax-m2.7", "minimax-m2.7");
     add_alias!("minimax-m3", "minimax-m3");
+    add_alias!("MiniMax-M4", "minimax-m4");
 
     // DeepSeek aliases
     add_alias!("deepseek-flash", "deepseek-v4-flash");
@@ -7112,6 +7129,10 @@ mod tests {
         approx_eq(calculate_input_cost("kimi-k2.6", 1_000_000), 0.95);
         approx_eq(calculate_output_cost("kimi-k2.6", 1_000_000), 4.0);
         approx_eq(calculate_cache_cost("kimi-k2.6", 0, 1_000_000), 0.16);
+
+        approx_eq(calculate_input_cost("MiniMax-M4", 1_000_000), 0.80);
+        approx_eq(calculate_output_cost("MiniMax-M4", 1_000_000), 3.10);
+        approx_eq(calculate_cache_cost("MiniMax-M4", 0, 1_000_000), 0.05);
 
         approx_eq(calculate_input_cost("minimax-m2.7", 1_000_000), 0.30);
         approx_eq(calculate_output_cost("minimax-m2.7", 1_000_000), 1.20);
