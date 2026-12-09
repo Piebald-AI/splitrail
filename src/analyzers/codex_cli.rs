@@ -735,11 +735,14 @@ pub(crate) fn parse_codex_cli_jsonl_file(
                     }
 
                     if let Some(info) = event.info {
-                        // Codex repeats the previous token_count (same cumulative
-                        // total) e.g. around compaction. Its usage was already counted.
-                        if info.total_token_usage.is_some()
-                            && info.total_token_usage == previous_total_usage
-                        {
+                        // Around compaction Codex can repeat its cumulative total
+                        // after logging a tool call. Only the token counts repeat;
+                        // Cloud already knows the tool stats by this event's hash.
+                        // Keep that row and timestamp when it carries tool stats,
+                        // or the next event could upload the same calls again.
+                        let repeats_usage = info.total_token_usage.is_some()
+                            && info.total_token_usage == previous_total_usage;
+                        if repeats_usage && current_tool_stats.tool_calls == 0 {
                             skipped_token_counts += 1;
                             continue;
                         }
@@ -769,11 +772,11 @@ pub(crate) fn parse_codex_cli_jsonl_file(
                                 fallback
                             });
 
-                            let mut stats = stats_from_usage(
-                                &token_usage,
-                                &model_state.name,
-                                wrapper.timestamp,
-                            );
+                            let mut stats = if repeats_usage {
+                                Stats::default()
+                            } else {
+                                stats_from_usage(&token_usage, &model_state.name, wrapper.timestamp)
+                            };
                             stats.tool_calls = current_tool_stats.tool_calls;
                             stats.files_read = current_tool_stats.files_read;
                             stats.files_edited = current_tool_stats.files_edited;
