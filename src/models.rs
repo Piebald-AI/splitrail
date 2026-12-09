@@ -3823,6 +3823,17 @@ fn populate_defaults(
         },
         false
     );
+    add_model!(
+        "minimax-m4",
+        PricingStructure::Flat {
+            input_per_1m: 0.80,
+            output_per_1m: 3.10
+        },
+        CachingSupport::OpenAI {
+            cached_input_per_1m: 0.05
+        },
+        false
+    );
     // MiniMax-M3 is bracketed on input size: at or below 512k tokens the
     // permanent 50% discount applies, above it the undiscounted rates apply.
     add_model!(
@@ -4404,6 +4415,7 @@ fn populate_defaults(
     add_alias!("minimax-m2.5-20260211", "minimax-m2.5");
     add_alias!("minimax-m2.7", "minimax-m2.7");
     add_alias!("minimax-m3", "minimax-m3");
+    add_alias!("MiniMax-M4", "minimax-m4");
 
     // DeepSeek aliases
     add_alias!("deepseek-flash", "deepseek-v4-flash");
@@ -7112,6 +7124,10 @@ mod tests {
         approx_eq(calculate_input_cost("kimi-k2.6", 1_000_000), 0.95);
         approx_eq(calculate_output_cost("kimi-k2.6", 1_000_000), 4.0);
         approx_eq(calculate_cache_cost("kimi-k2.6", 0, 1_000_000), 0.16);
+
+        approx_eq(calculate_input_cost("MiniMax-M4", 1_000_000), 0.80);
+        approx_eq(calculate_output_cost("MiniMax-M4", 1_000_000), 3.10);
+        approx_eq(calculate_cache_cost("MiniMax-M4", 0, 1_000_000), 0.05);
 
         approx_eq(calculate_input_cost("minimax-m2.7", 1_000_000), 0.30);
         approx_eq(calculate_output_cost("minimax-m2.7", 1_000_000), 1.20);
