@@ -850,6 +850,72 @@ fn test_parse_codex_cli_keeps_logged_cache_writes_across_cumulative_totals() {
     );
 }
 
+/// Codex re-emits the previous token_count event (same cumulative total)
+/// around compaction and turn boundaries. The repeat carries the same
+/// last_token_usage, so it must not be counted a second time. The numbers
+/// are from a real Codex CLI 0.160.0 rollout: the counted turns add up to the
+/// final total_token_usage.
+#[test]
+fn test_parse_codex_cli_skips_reemitted_token_counts() {
+    let first = r#"{"total_token_usage":{"input_tokens":344478,"cached_input_tokens":3712,"output_tokens":237,"reasoning_output_tokens":0,"total_tokens":344715},"last_token_usage":{"input_tokens":344478,"cached_input_tokens":3712,"output_tokens":237,"reasoning_output_tokens":0,"total_tokens":344715}}"#;
+    let second = r#"{"total_token_usage":{"input_tokens":364780,"cached_input_tokens":3712,"output_tokens":742,"reasoning_output_tokens":0,"total_tokens":365522},"last_token_usage":{"input_tokens":20302,"cached_input_tokens":0,"output_tokens":505,"reasoning_output_tokens":0,"total_tokens":20807}}"#;
+    let stats = parse_token_counts("gpt-5-codex", &[first, first, second, second]);
+
+    assert_eq!(stats.len(), 2);
+    assert_eq!(stats.iter().map(|s| s.output_tokens).sum::<u64>(), 742);
+    assert_eq!(
+        stats
+            .iter()
+            .map(|s| s.input_tokens + s.cached_tokens)
+            .sum::<u64>(),
+        364_780
+    );
+    assert_eq!(stats.iter().map(|s| s.cache_read_tokens).sum::<u64>(), 3712);
+}
+
+#[test]
+fn repeat_with_tools_keeps_its_upload_row_without_billing_tokens() {
+    let file = NamedTempFile::new().unwrap();
+    let rollout = concat!(
+        r#"{"timestamp":"2026-11-05T23:59:59Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100},"last_token_usage":{"input_tokens":100}}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-11-06T00:00:00Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-11-06T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100},"last_token_usage":{"input_tokens":100}}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-11-07T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150},"last_token_usage":{"input_tokens":50}}}}"#,
+        "\n",
+    );
+    // With only last-token counts the old counting path still runs, giving us
+    // the IDs Cloud users already uploaded at these same timestamps.
+    std::fs::write(
+        file.path(),
+        rollout.replace("total_token_usage", "unused_total"),
+    )
+    .unwrap();
+    let (before, _) = parse_codex_cli_jsonl_file(file.path()).unwrap();
+    std::fs::write(file.path(), rollout).unwrap();
+    let (after, _) = parse_codex_cli_jsonl_file(file.path()).unwrap();
+
+    assert_eq!(after.len(), 3);
+    for (after, before) in after.iter().zip(&before) {
+        assert_eq!(after.global_hash, before.global_hash);
+        assert_eq!(after.date, before.date);
+        assert_eq!(after.stats.tool_calls, before.stats.tool_calls);
+    }
+    assert_eq!(after[1].stats.tool_calls, 1);
+    assert_eq!(after[1].stats.terminal_commands, 1);
+    assert_eq!(
+        after[1].stats.input_tokens + after[1].stats.cached_tokens,
+        0
+    );
+    assert_eq!(after[1].stats.cost, 0.0);
+    assert_eq!(
+        after[2].stats.input_tokens + after[2].stats.cached_tokens,
+        50
+    );
+}
+
 #[test]
 fn test_codex_availability() {
     let analyzer = CodexCliAnalyzer::new();
