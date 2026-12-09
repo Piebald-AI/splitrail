@@ -47,42 +47,38 @@ pub(crate) fn claude_projects_dir(
         .map(|config_dir| config_dir.join("projects"))
 }
 
-/// Claude Code deletes transcripts older than `cleanupPeriodDays` (30 by default),
-/// which takes that history out of Splitrail's stats too.
+/// Suggest a year of history so users can compare usage across months.
 const RECOMMENDED_CLEANUP_PERIOD_DAYS: u64 = 365;
 
 /// Claude Code's settings.json is a few KB; anything bigger isn't worth reading for a hint.
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
-/// Returns a warning when the Claude Code settings file at `settings_path` leaves
-/// `cleanupPeriodDays` unset or below [`RECOMMENDED_CLEANUP_PERIOD_DAYS`].
-///
-/// Best effort: a missing file means Claude Code's default applies, but anything we
-/// can't read cheaply (not a regular file, too large, read or parse error) is skipped
-/// silently so the check can never hold up startup.
+/// Summarize the user file if its cleanup setting is missing, invalid, or below a year.
+/// Managed or project settings can override this file, so the hint can't say when
+/// Claude Code will delete anything. Skip files we can't read or parse cheaply.
 pub(crate) fn cleanup_period_warning(settings_path: &Path) -> Option<String> {
-    let days = match std::fs::metadata(settings_path) {
+    let value = match std::fs::metadata(settings_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return None,
         Ok(meta) if !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES => return None,
         Ok(_) => {
             let mut bytes = std::fs::read(settings_path).ok()?;
-            let settings = simd_json::to_owned_value(&mut bytes).ok()?;
-            settings.get("cleanupPeriodDays").and_then(|v| v.as_u64())
+            let mut settings = simd_json::to_owned_value(&mut bytes).ok()?;
+            settings.as_object_mut()?.remove("cleanupPeriodDays")
         }
     };
-    if days.is_some_and(|days| days >= RECOMMENDED_CLEANUP_PERIOD_DAYS) {
-        return None;
-    }
-    let current = match days {
-        Some(days) => format!("cleanupPeriodDays is {days}"),
-        None => "cleanupPeriodDays is not set (default 30)".to_string(),
+    let status = match value {
+        None => "unset".into(),
+        Some(value) => match value.as_u64() {
+            Some(days) if days >= RECOMMENDED_CLEANUP_PERIOD_DAYS => return None,
+            Some(days) if days > 0 => days.to_string(),
+            // Claude Code requires a positive whole number of days. Invalid
+            // values aren't the same as an absent setting that can use a default.
+            _ => "invalid".into(),
+        },
     };
     Some(format!(
-        "Claude Code deletes conversations older than cleanupPeriodDays, so Splitrail \
-         loses them too. {current}; set it to at least {RECOMMENDED_CLEANUP_PERIOD_DAYS} \
-         in {} to keep your usage history.",
-        settings_path.display()
+        "Claude Code cleanupPeriodDays: {status} in user settings.json. Old chats may expire."
     ))
 }
 

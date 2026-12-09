@@ -14,7 +14,7 @@ use crate::utils::{
 use crate::watcher::{FileWatcher, RealtimeStatsManager, WatcherEvent};
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::style::{Print, ResetColor, SetForegroundColor};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -1288,7 +1288,6 @@ async fn run_app(
                         &visible_projects,
                         format_options,
                         &mut project_ui_state,
-                        &update_status.lock(),
                     );
                     return;
                 }
@@ -1368,12 +1367,10 @@ async fn run_app(
             }
 
             // Handle update notification dismissal
-            if dismisses_update_notice(
-                &key,
-                model_filter_active,
-                project_browser_active,
-                project_filter_active,
-            ) {
+            if !model_filter_active
+                && !project_browser_active
+                && matches!(key.code, KeyCode::Char('u'))
+            {
                 let mut status = update_status.lock();
                 if matches!(
                     *status,
@@ -2016,67 +2013,32 @@ fn draw_ui(
     // Check if we have an error to determine help area height
     let has_error = matches!(*upload_status.lock(), UploadStatus::Failed(_));
 
-    let banner_lines = build_banner_lines(
-        frame.area().width,
-        &update_status.lock(),
-        ui_state.settings_warning,
-    );
-    let show_banner = !banner_lines.is_empty();
-
-    // Adjust layout based on whether we have data and update banner
-    let (chunks, chunk_offset) = if has_data {
-        if show_banner {
-            let mut constraints = vec![
-                Constraint::Length(if ui_state.show_header { 3 } else { 0 }), // Header
-                Constraint::Length(banner_lines.len() as u16),                // Banner(s)
-                Constraint::Length(1),                                        // Tabs
-                Constraint::Min(3),                                           // Main table
-            ];
-            if ui_state.show_totals {
-                constraints.push(Constraint::Length(9)); // Summary stats
-            }
-            constraints.push(Constraint::Length(if has_error { 4 } else { 2 })); // Help text
-            (
-                Layout::vertical(constraints).split(frame.area()),
-                1, // Offset for banner
-            )
-        } else {
-            let mut constraints = vec![
-                Constraint::Length(if ui_state.show_header { 3 } else { 0 }), // Header
-                Constraint::Length(1),                                        // Tabs
-                Constraint::Min(3),                                           // Main table
-            ];
-            if ui_state.show_totals {
-                constraints.push(Constraint::Length(9)); // Summary stats
-            }
-            constraints.push(Constraint::Length(if has_error { 4 } else { 2 })); // Help text
-            (
-                Layout::vertical(constraints).split(frame.area()),
-                0, // No offset
-            )
-        }
-    } else if show_banner {
-        (
-            Layout::vertical([
-                Constraint::Length(if ui_state.show_header { 3 } else { 0 }), // Header
-                Constraint::Length(banner_lines.len() as u16),                // Banner(s)
-                Constraint::Min(3),                                           // No-data message
-                Constraint::Length(1),                                        // Help text
-            ])
-            .split(frame.area()),
-            1, // Offset for banner
-        )
-    } else {
-        (
-            Layout::vertical([
-                Constraint::Length(if ui_state.show_header { 3 } else { 0 }), // Header
-                Constraint::Min(3),                                           // No-data message
-                Constraint::Length(1),                                        // Help text
-            ])
-            .split(frame.area()),
-            0, // No offset
-        )
+    let update_banner = match &*update_status.lock() {
+        crate::version_check::UpdateStatus::Available { latest, current } if has_data => Some(
+            Paragraph::new(format!(
+                " New version available: {current} -> {latest} (press 'u' to dismiss)"
+            ))
+            .style(
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ),
+        _ => None,
     };
+    let mut constraints = vec![Constraint::Length(if ui_state.show_header { 3 } else { 0 })];
+    constraints.extend(update_banner.as_ref().map(|_| Constraint::Length(1)));
+    if has_data {
+        constraints.extend([Constraint::Length(1), Constraint::Min(3)]); // Tabs and table
+        if ui_state.show_totals {
+            constraints.push(Constraint::Length(9)); // Summary stats
+        }
+        constraints.push(Constraint::Length(if has_error { 4 } else { 2 })); // Help text
+    } else {
+        constraints.extend([Constraint::Min(3), Constraint::Length(1)]); // No-data message and help
+    }
+    let chunks = Layout::vertical(constraints).split(frame.area());
+    let chunk_offset = usize::from(update_banner.is_some());
 
     // Header
     let header = Paragraph::new(Text::from(vec![
@@ -2093,12 +2055,13 @@ fn draw_ui(
                 .add_modifier(Modifier::BOLD),
         ),
     ]));
-    frame.render_widget(header, chunks[0]);
+    let header_area = draw_settings_notice(frame, chunks[0], ui_state.settings_warning);
+    frame.render_widget(header, header_area);
 
-    // Banner(s) (if showing)
-    if show_banner {
-        frame.render_widget(Paragraph::new(banner_lines), chunks[1]);
+    if let Some(banner) = update_banner {
+        frame.render_widget(banner, chunks[1]);
     }
+    let footer_warning = ui_state.settings_warning.filter(|_| !ui_state.show_header);
 
     if has_data {
         // Tabs
@@ -2190,7 +2153,7 @@ fn draw_ui(
             };
 
             // Help text for data view with upload status
-            let help_area = chunks[help_chunk_offset];
+            let help_area = draw_settings_notice(frame, chunks[help_chunk_offset], footer_warning);
 
             // Split help area horizontally: help text on left, upload status on right
             let help_chunks = Layout::horizontal([
@@ -2321,12 +2284,13 @@ fn draw_ui(
             "You don't have any agentic development tool data.  Once you start using Claude Code / Codex CLI / Gemini CLI / Qwen Code / Cline / Roo Code / Kilo Code / GitHub Copilot / GitHub Copilot CLI / OpenCode / Pi Agent, you'll see some data here.",
             Style::default().add_modifier(Modifier::DIM),
         ));
-        frame.render_widget(no_data_message, chunks[1 + chunk_offset]);
+        let message_area = draw_settings_notice(frame, chunks[1], footer_warning);
+        frame.render_widget(no_data_message, message_area);
 
         // Help text for no-data view
         let help =
             Paragraph::new("Press q to quit").style(Style::default().add_modifier(Modifier::DIM));
-        frame.render_widget(help, chunks[2 + chunk_offset]);
+        frame.render_widget(help, chunks[2]);
     }
 }
 
@@ -2335,19 +2299,16 @@ fn draw_project_browser(
     projects: &[ProjectSummary],
     format_options: &NumberFormatOptions,
     ui_state: &mut ProjectBrowserUiState,
-    update_status: &crate::version_check::UpdateStatus,
 ) {
-    let banner_lines =
-        build_banner_lines(frame.area().width, update_status, ui_state.settings_warning);
     let chunks = Layout::vertical([
         Constraint::Length(if ui_state.show_header { 3 } else { 0 }),
-        Constraint::Length(banner_lines.len() as u16),
         Constraint::Min(3),
         Constraint::Length(2),
     ])
     .split(frame.area());
 
     if ui_state.show_header {
+        let header_area = draw_settings_notice(frame, chunks[0], ui_state.settings_warning);
         frame.render_widget(
             Paragraph::new(Text::from(vec![
                 Line::styled(
@@ -2363,19 +2324,15 @@ fn draw_project_browser(
                         .add_modifier(Modifier::BOLD),
                 ),
             ])),
-            chunks[0],
+            header_area,
         );
-    }
-
-    if !banner_lines.is_empty() {
-        frame.render_widget(Paragraph::new(banner_lines), chunks[1]);
     }
 
     if projects.is_empty() {
         frame.render_widget(
             Paragraph::new("No matching projects found")
                 .style(Style::default().add_modifier(Modifier::DIM)),
-            chunks[2],
+            chunks[1],
         );
     } else {
         let rows = projects.iter().map(|project| {
@@ -2420,7 +2377,7 @@ fn draw_project_browser(
         .header(header)
         .highlight_symbol("→ ")
         .row_highlight_style(Style::default().fg(Color::Black).bg(ui_state.accent));
-        frame.render_stateful_widget(table, chunks[2], ui_state.table_state);
+        frame.render_stateful_widget(table, chunks[1], ui_state.table_state);
     }
 
     let help = if ui_state.filter_active {
@@ -2439,11 +2396,13 @@ fn draw_project_browser(
             ui_state.filter
         )
     };
+    let footer_warning = ui_state.settings_warning.filter(|_| !ui_state.show_header);
+    let keys_area = draw_settings_notice(frame, chunks[2], footer_warning);
     frame.render_widget(
         Paragraph::new(help)
             .style(Style::default().add_modifier(Modifier::DIM))
             .wrap(ratatui::widgets::Wrap { trim: true }),
-        chunks[3],
+        keys_area,
     );
 }
 
@@ -2575,84 +2534,25 @@ fn split_terminal_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Whether a key press dismisses the update notice. Plain `u` works in the
-/// main view and the project browser; while a filter is being edited `u` is
-/// literal text, and in the project browser Ctrl+U clears the filter instead.
-fn dismisses_update_notice(
-    key: &KeyEvent,
-    model_filter_active: bool,
-    project_browser_active: bool,
-    project_filter_active: bool,
-) -> bool {
-    matches!(key.code, KeyCode::Char('u'))
-        && !model_filter_active
-        && !project_filter_active
-        && !(project_browser_active && key.modifiers.contains(KeyModifiers::CONTROL))
-}
-
-/// Banner lines: update notice and/or the Claude Code retention warning.
-/// Each notice is word-wrapped to the terminal width so the banner chunk
-/// can be sized from the real row count; a notice that fits keeps one row.
-fn build_banner_lines(
-    width: u16,
-    update_status: &crate::version_check::UpdateStatus,
-    settings_warning: Option<&str>,
-) -> Vec<Line<'static>> {
-    let mut notices: Vec<(String, Style)> = Vec::new();
-    if let crate::version_check::UpdateStatus::Available { latest, current } = update_status {
-        notices.push((
-            format!("New version available: {current} -> {latest} (press 'u' to dismiss)"),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
+/// Use the last row of an existing header or help area for the settings hint.
+/// Adding a banner row would shrink the stats table and can hide a whole day
+/// when the model column wraps. Keep one line for the area's usual content.
+fn draw_settings_notice(frame: &mut Frame, area: Rect, warning: Option<&str>) -> Rect {
+    let Some(warning) = warning.filter(|_| area.height > 1) else {
+        return area;
+    };
+    frame.render_widget(
+        Paragraph::new(warning).style(Style::default().fg(Color::Yellow)),
+        Rect {
+            y: area.bottom() - 1,
+            height: 1,
+            ..area
+        },
+    );
+    Rect {
+        height: area.height - 1,
+        ..area
     }
-    if let Some(warning) = settings_warning {
-        notices.push((
-            format!("Warning: {warning}"),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    let banner_width = usize::from(width).saturating_sub(1);
-    notices
-        .into_iter()
-        .flat_map(|(text, style)| {
-            wrap_banner_text(&text, banner_width)
-                .into_iter()
-                .map(move |row| Line::styled(format!(" {row}"), style))
-        })
-        .collect()
-}
-
-/// Word-wrap a banner notice to `width` columns, hard-wrapping only words
-/// wider than the line. Always returns at least one row.
-fn wrap_banner_text(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-
-    for word in text.split(' ') {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{current} {word}")
-        };
-        if terminal_text_width(&candidate) <= width {
-            current = candidate;
-            continue;
-        }
-        if !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
-        }
-        let mut word_lines = split_terminal_text(word, width);
-        current = word_lines.pop().unwrap_or_default();
-        lines.extend(word_lines);
-    }
-
-    if !current.is_empty() || lines.is_empty() {
-        lines.push(current);
-    }
-    lines
 }
 
 fn wrap_model_usage_text(text: &str, width: usize, style: Style) -> Text<'static> {

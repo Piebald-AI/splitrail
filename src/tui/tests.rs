@@ -1557,12 +1557,15 @@ fn test_tui_stats_accumulation_with_multiple_analyzers() {
     assert!((dst.cost() - 0.03).abs() < 0.01);
 }
 
-const LONG_SETTINGS_WARNING: &str = "Claude Code deletes conversations older than cleanupPeriodDays, so Splitrail loses them too. cleanupPeriodDays is 30; set it to at least 365 in /home/me/.claude/settings.json to keep your usage history.";
+const SETTINGS_WARNING: &str =
+    "Claude Code cleanupPeriodDays: 30 in user settings.json. Old chats may expire.";
 
 fn render_main_view(
     display_stats: &[crate::types::SharedAnalyzerView],
     settings_warning: Option<&str>,
-) -> Vec<String> {
+    viewport: (u16, u16),
+    show_header: bool,
+) -> String {
     let mut table_states = vec![TableState::default(); display_stats.len()];
     let mut window_offsets = vec![0; display_stats.len()];
     let mut period_filters = vec![None; display_stats.len()];
@@ -1583,20 +1586,17 @@ fn render_main_view(
         project_name: None,
         sort_reversed: false,
         hide_empty_periods: false,
-        show_totals: false,
+        show_totals: true,
         quit_pending: false,
         accent: Color::Cyan,
         hidden_cols: &hidden_cols,
         color_costs: false,
-        show_header: true,
+        show_header,
         settings_warning,
     };
     let upload_status = Arc::new(parking_lot::Mutex::new(crate::tui::UploadStatus::None));
     let update_status = Arc::new(parking_lot::Mutex::new(
-        crate::version_check::UpdateStatus::Available {
-            latest: "9.9.9".to_string(),
-            current: "1.0.0".to_string(),
-        },
+        crate::version_check::UpdateStatus::UpToDate,
     ));
     let format_options = crate::utils::NumberFormatOptions {
         use_comma: false,
@@ -1606,7 +1606,7 @@ fn render_main_view(
         cost_decimal_places: 2,
         decimal_places: 2,
     };
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(viewport.0, viewport.1)).unwrap();
     terminal
         .draw(|frame| {
             crate::tui::draw_ui(
@@ -1619,28 +1619,46 @@ fn render_main_view(
             );
         })
         .unwrap();
-    let buffer = terminal.backend().buffer();
-    (0..buffer.area.height)
-        .map(|y| {
-            (0..buffer.area.width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
         .collect()
 }
 
 #[test]
-fn settings_warning_wraps_and_is_not_overwritten_in_no_data_view() {
-    let rows = render_main_view(&[], Some(LONG_SETTINGS_WARNING));
-    let screen = rows.join("\n");
-    // Update notice fits in 80 columns, so it keeps a single row.
-    assert!(rows[3].contains("New version available: 1.0.0 -> 9.9.9"));
-    assert!(rows[4].contains("Warning: Claude Code deletes"));
-    // The tail of the warning is wrapped onto later rows instead of clipped.
-    assert!(screen.contains("settings.json"), "{screen}");
-    assert!(screen.contains("usage history."), "{screen}");
-    // The no-data message renders below the banner rather than over it.
-    assert!(screen.contains("You don't have any agentic"), "{screen}");
+fn settings_warning_is_visible_with_no_data() {
+    for show_header in [true, false] {
+        let screen = render_main_view(&[], Some(SETTINGS_WARNING), (80, 24), show_header);
+        assert!(screen.contains(SETTINGS_WARNING), "{screen}");
+        assert!(screen.contains("You don't have any agentic"), "{screen}");
+        assert!(screen.contains("Press q to quit"), "{screen}");
+    }
+}
+
+#[test]
+fn settings_warning_leaves_room_for_the_usage_day() {
+    let date = "2025-01-01";
+    let mut day = make_daily_stats(date, 100, 1, 1);
+    day.models = BTreeMap::from([("claude-opus-4-6".into(), 1)]);
+    let view = AnalyzerStatsView {
+        daily_stats: BTreeMap::from([(date.into(), day)]),
+        session_aggregates: vec![],
+        num_conversations: 1,
+        analyzer_name: Arc::from("Claude Code"),
+    };
+    let display = crate::tui::build_display_stats(&[Arc::new(parking_lot::RwLock::new(view))]);
+    for show_header in [true, false] {
+        // At this size a wrapped models column leaves no spare row under the header.
+        let viewport = (128, 24);
+        let before = render_main_view(&display, None, viewport, show_header);
+        assert!(before.contains("1/1/2025"), "{before}");
+        let after = render_main_view(&display, Some(SETTINGS_WARNING), viewport, show_header);
+        assert!(after.contains(SETTINGS_WARNING), "{after}");
+        assert!(after.contains("1/1/2025"), "{after}");
+    }
 }
 
 #[test]
@@ -1653,11 +1671,7 @@ fn settings_warning_is_shown_in_project_browser() {
         accent: Color::Cyan,
         show_header: true,
         quit_pending: false,
-        settings_warning: Some(LONG_SETTINGS_WARNING),
-    };
-    let update_status = crate::version_check::UpdateStatus::Available {
-        latest: "9.9.9".to_string(),
-        current: "1.0.0".to_string(),
+        settings_warning: Some(SETTINGS_WARNING),
     };
     let format_options = crate::utils::NumberFormatOptions {
         use_comma: false,
@@ -1670,45 +1684,16 @@ fn settings_warning_is_shown_in_project_browser() {
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| {
-            crate::tui::draw_project_browser(
-                frame,
-                &[],
-                &format_options,
-                &mut ui_state,
-                &update_status,
-            );
+            crate::tui::draw_project_browser(frame, &[], &format_options, &mut ui_state);
         })
         .unwrap();
-    let buffer = terminal.backend().buffer();
-    let rows: Vec<String> = (0..buffer.area.height)
-        .map(|y| {
-            (0..buffer.area.width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
         .collect();
-    let screen = rows.join("\n");
-    assert!(
-        rows[3].contains("New version available: 1.0.0 -> 9.9.9"),
-        "{screen}"
-    );
-    assert!(rows[4].contains("Warning: Claude Code deletes"), "{screen}");
-    assert!(screen.contains("usage history."), "{screen}");
-    // The project list renders below the banner rather than over it.
+    assert!(screen.contains(SETTINGS_WARNING), "{screen}");
     assert!(screen.contains("No matching projects found"), "{screen}");
-
-    // The banner says "press 'u' to dismiss", so plain `u` must work here,
-    // while filter editing keeps `u` literal and Ctrl+U clears the filter.
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let plain_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE);
-    let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
-    assert!(crate::tui::dismisses_update_notice(
-        &plain_u, false, true, false
-    ));
-    assert!(!crate::tui::dismisses_update_notice(
-        &plain_u, false, true, true
-    ));
-    assert!(!crate::tui::dismisses_update_notice(
-        &ctrl_u, false, true, false
-    ));
 }

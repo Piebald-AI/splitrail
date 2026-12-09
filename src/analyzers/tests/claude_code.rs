@@ -334,16 +334,23 @@ fn test_cleanup_period_warning_flags_short_or_missing_retention() {
     let temp_dir = tempfile::tempdir().unwrap();
     let settings = temp_dir.path().join("settings.json");
 
-    // No settings file: Claude Code falls back to its 30-day default.
+    // The user file is only one source, so a missing value doesn't prove
+    // Claude Code will use its 30-day fallback.
     let warning = cleanup_period_warning(&settings).expect("missing file should warn");
-    assert!(warning.contains("not set (default 30)"));
+    assert!(warning.contains("cleanupPeriodDays: unset in user settings.json"));
 
     std::fs::write(&settings, r#"{"model": "opus"}"#).unwrap();
-    assert!(cleanup_period_warning(&settings).is_some());
+    assert_eq!(cleanup_period_warning(&settings), Some(warning));
 
     std::fs::write(&settings, r#"{"cleanupPeriodDays": 30}"#).unwrap();
     let warning = cleanup_period_warning(&settings).expect("30 days should warn");
-    assert!(warning.contains("cleanupPeriodDays is 30"));
+    assert!(warning.contains("cleanupPeriodDays: 30 in user settings.json"));
+
+    for invalid in ["0", "-1", r#""30""#] {
+        std::fs::write(&settings, format!(r#"{{"cleanupPeriodDays": {invalid}}}"#)).unwrap();
+        let warning = cleanup_period_warning(&settings).expect("invalid value should warn");
+        assert!(warning.contains("cleanupPeriodDays: invalid"));
+    }
 
     std::fs::write(&settings, r#"{"cleanupPeriodDays": 99999}"#).unwrap();
     assert_eq!(cleanup_period_warning(&settings), None);
