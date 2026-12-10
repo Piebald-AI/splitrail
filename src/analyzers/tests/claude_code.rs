@@ -1,10 +1,10 @@
 use crate::analyzer::{Analyzer, DataSource};
 use crate::analyzers::claude_code::{
     ClaudeCodeAnalyzer, TokenFingerprint, calculate_cost_from_tokens, claude_projects_dir,
-    deduplicate_grouped_messages, deduplicate_messages, extract_and_hash_project_id,
-    extract_and_hash_project_id_in, is_claude_transcript_path, merge_message_into,
-    parent_transcript_path, parse_jsonl_file, read_session_title, subagent_description,
-    subagent_session_name,
+    cleanup_period_warning, deduplicate_grouped_messages, deduplicate_messages,
+    extract_and_hash_project_id, extract_and_hash_project_id_in, is_claude_transcript_path,
+    merge_message_into, parent_transcript_path, parse_jsonl_file, read_session_title,
+    subagent_description, subagent_session_name,
 };
 use crate::types::{Application, ConversationMessage, MessageRole, Stats};
 use chrono::{TimeZone, Utc};
@@ -327,6 +327,42 @@ fn test_claude_projects_dir_respects_config_override() {
         Some(PathBuf::from("/home/user/.claude/projects"))
     );
     assert_eq!(claude_projects_dir(None, None), None);
+}
+
+#[test]
+fn test_cleanup_period_warning_flags_short_or_missing_retention() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let settings = temp_dir.path().join("settings.json");
+
+    // The user file is only one source, so a missing value doesn't prove
+    // Claude Code will use its 30-day fallback.
+    let warning = cleanup_period_warning(&settings).expect("missing file should warn");
+    assert!(warning.contains("cleanupPeriodDays: unset in user settings.json"));
+
+    std::fs::write(&settings, r#"{"model": "opus"}"#).unwrap();
+    assert_eq!(cleanup_period_warning(&settings), Some(warning));
+
+    std::fs::write(&settings, r#"{"cleanupPeriodDays": 30}"#).unwrap();
+    let warning = cleanup_period_warning(&settings).expect("30 days should warn");
+    assert!(warning.contains("cleanupPeriodDays: 30 in user settings.json"));
+
+    for invalid in ["0", "-1", r#""30""#] {
+        std::fs::write(&settings, format!(r#"{{"cleanupPeriodDays": {invalid}}}"#)).unwrap();
+        let warning = cleanup_period_warning(&settings).expect("invalid value should warn");
+        assert!(warning.contains("cleanupPeriodDays: invalid"));
+    }
+
+    std::fs::write(&settings, r#"{"cleanupPeriodDays": 99999}"#).unwrap();
+    assert_eq!(cleanup_period_warning(&settings), None);
+
+    // Unparseable settings: don't guess.
+    std::fs::write(&settings, "{not json").unwrap();
+    assert_eq!(cleanup_period_warning(&settings), None);
+
+    // Not a regular file: skip rather than risk a blocking read.
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    assert_eq!(cleanup_period_warning(&settings), None);
 }
 
 #[test]

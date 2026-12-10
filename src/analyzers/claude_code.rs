@@ -47,6 +47,41 @@ pub(crate) fn claude_projects_dir(
         .map(|config_dir| config_dir.join("projects"))
 }
 
+/// Suggest a year of history so users can compare usage across months.
+const RECOMMENDED_CLEANUP_PERIOD_DAYS: u64 = 365;
+
+/// Claude Code's settings.json is a few KB; anything bigger isn't worth reading for a hint.
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+
+/// Summarize the user file if its cleanup setting is missing, invalid, or below a year.
+/// Managed or project settings can override this file, so the hint can't say when
+/// Claude Code will delete anything. Skip files we can't read or parse cheaply.
+pub(crate) fn cleanup_period_warning(settings_path: &Path) -> Option<String> {
+    let value = match std::fs::metadata(settings_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+        Ok(meta) if !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES => return None,
+        Ok(_) => {
+            let mut bytes = std::fs::read(settings_path).ok()?;
+            let mut settings = simd_json::to_owned_value(&mut bytes).ok()?;
+            settings.as_object_mut()?.remove("cleanupPeriodDays")
+        }
+    };
+    let status = match value {
+        None => "unset".into(),
+        Some(value) => match value.as_u64() {
+            Some(days) if days >= RECOMMENDED_CLEANUP_PERIOD_DAYS => return None,
+            Some(days) if days > 0 => days.to_string(),
+            // Claude Code requires a positive whole number of days. Invalid
+            // values aren't the same as an absent setting that can use a default.
+            _ => "invalid".into(),
+        },
+    };
+    Some(format!(
+        "Claude may delete old chats. cleanupPeriodDays: {status} in user settings.json."
+    ))
+}
+
 pub struct ClaudeCodeAnalyzer {
     discovery_was_complete: AtomicBool,
 }
@@ -64,6 +99,12 @@ impl ClaudeCodeAnalyzer {
         let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
         let home_dir = dirs::home_dir();
         claude_projects_dir(config_dir.as_deref(), home_dir.as_deref())
+    }
+
+    /// See [`cleanup_period_warning`]; silent for users without Claude Code data.
+    pub fn settings_warning() -> Option<String> {
+        let projects_dir = Self::data_dir().filter(|dir| dir.is_dir())?;
+        cleanup_period_warning(&projects_dir.parent()?.join("settings.json"))
     }
 
     pub(crate) fn discover_sources_in(&self, projects_dir: &Path) -> Vec<DataSource> {

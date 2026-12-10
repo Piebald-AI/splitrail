@@ -435,6 +435,7 @@ async fn run_default(format_options: utils::NumberFormatOptions) {
         config.tui.clone(),
         upload_status.clone(),
         update_status,
+        ClaudeCodeAnalyzer::settings_warning(),
         file_watcher,
         stats_manager,
     ) {

@@ -1556,3 +1556,151 @@ fn test_tui_stats_accumulation_with_multiple_analyzers() {
     assert_eq!(dst.tool_calls, 6);
     assert!((dst.cost() - 0.03).abs() < 0.01);
 }
+
+const SETTINGS_WARNING: &str =
+    "Claude may delete old chats. cleanupPeriodDays: 30 in user settings.json.";
+
+fn render_main_view(
+    display_stats: &[crate::types::SharedAnalyzerView],
+    settings_warning: Option<&str>,
+    viewport: (u16, u16),
+    show_header: bool,
+) -> String {
+    let mut table_states = vec![TableState::default(); display_stats.len()];
+    let mut window_offsets = vec![0; display_stats.len()];
+    let mut period_filters = vec![None; display_stats.len()];
+    let hidden_cols = HashSet::new();
+    let mut ui_state = crate::tui::UiState {
+        table_states: &mut table_states,
+        _scroll_offset: 0,
+        selected_tab: 0,
+        aggregate_view_mode: AggregateViewMode::Daily,
+        stats_view_mode: crate::tui::StatsViewMode::Aggregate,
+        session_window_offsets: &mut window_offsets,
+        session_period_filters: &mut period_filters,
+        date_jump_active: false,
+        date_jump_buffer: "",
+        model_filter_active: false,
+        model_filter: "",
+        model_usage_share_metric: ModelUsageShareMetric::Tokens,
+        project_name: None,
+        sort_reversed: false,
+        hide_empty_periods: false,
+        show_totals: true,
+        quit_pending: false,
+        accent: Color::Cyan,
+        hidden_cols: &hidden_cols,
+        color_costs: false,
+        show_header,
+        settings_warning,
+    };
+    let upload_status = Arc::new(parking_lot::Mutex::new(crate::tui::UploadStatus::None));
+    let update_status = Arc::new(parking_lot::Mutex::new(
+        crate::version_check::UpdateStatus::UpToDate,
+    ));
+    let format_options = crate::utils::NumberFormatOptions {
+        use_comma: false,
+        use_human: false,
+        locale: "en".to_string(),
+        currency_symbol: "$".to_string(),
+        cost_decimal_places: 2,
+        decimal_places: 2,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(viewport.0, viewport.1)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::tui::draw_ui(
+                frame,
+                display_stats,
+                &format_options,
+                &mut ui_state,
+                upload_status.clone(),
+                update_status.clone(),
+            );
+        })
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+#[test]
+fn settings_warning_is_visible_with_no_data() {
+    for show_header in [true, false] {
+        let screen = render_main_view(&[], Some(SETTINGS_WARNING), (80, 24), show_header);
+        assert!(screen.contains(SETTINGS_WARNING), "{screen}");
+        assert!(screen.contains("You don't have any agentic"), "{screen}");
+        assert!(screen.contains("Press q to quit"), "{screen}");
+    }
+    let narrow = render_main_view(&[], Some(SETTINGS_WARNING), (60, 24), true);
+    assert!(narrow.contains("Claude may delete old chats."));
+    assert!(narrow.contains("cleanupPeriodDays: 30"));
+}
+
+#[test]
+fn settings_warning_leaves_room_for_the_usage_day() {
+    let date = "2025-01-01";
+    let mut day = make_daily_stats(date, 100, 1, 1);
+    day.models = BTreeMap::from([("claude-opus-4-6".into(), 1)]);
+    let view = AnalyzerStatsView {
+        daily_stats: BTreeMap::from([(date.into(), day)]),
+        session_aggregates: vec![],
+        num_conversations: 1,
+        analyzer_name: Arc::from("Claude Code"),
+    };
+    let display = crate::tui::build_display_stats(&[Arc::new(parking_lot::RwLock::new(view))]);
+    for show_header in [true, false] {
+        // At this size a wrapped models column leaves no spare row under the header.
+        let viewport = (128, 24);
+        let before = render_main_view(&display, None, viewport, show_header);
+        assert!(before.contains("1/1/2025"), "{before}");
+        let after = render_main_view(&display, Some(SETTINGS_WARNING), viewport, show_header);
+        assert!(after.contains("Claude may delete old chats."), "{after}");
+        assert!(after.contains("1/1/2025"), "{after}");
+    }
+    let no_header = render_main_view(&display, Some(SETTINGS_WARNING), (80, 24), false);
+    assert!(no_header.contains("Claude may delete old chats."));
+    assert!(no_header.contains("p for projects"));
+    assert!(no_header.contains("f to filter models"));
+}
+
+#[test]
+fn settings_warning_is_shown_in_project_browser() {
+    let mut table_state = TableState::default();
+    let mut ui_state = crate::tui::ProjectBrowserUiState {
+        table_state: &mut table_state,
+        filter: "",
+        filter_active: false,
+        accent: Color::Cyan,
+        show_header: true,
+        quit_pending: false,
+        settings_warning: Some(SETTINGS_WARNING),
+    };
+    let format_options = crate::utils::NumberFormatOptions {
+        use_comma: false,
+        use_human: false,
+        locale: "en".to_string(),
+        currency_symbol: "$".to_string(),
+        cost_decimal_places: 2,
+        decimal_places: 2,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::tui::draw_project_browser(frame, &[], &format_options, &mut ui_state);
+        })
+        .unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains(SETTINGS_WARNING), "{screen}");
+    assert!(screen.contains("No matching projects found"), "{screen}");
+}
