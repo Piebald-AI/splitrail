@@ -1444,40 +1444,44 @@ fn populate_defaults(
         }),
         false
     );
-    add_model!(
-        "gpt-6.2-astra",
-        PricingStructure::Tiered(TieredPricing {
-            tiers: vec![
-                PricingTier {
-                    max_tokens: Some(272_000),
-                    input_per_1m: 8.0,
-                    output_per_1m: 40.0
-                },
-                PricingTier {
-                    max_tokens: None,
-                    input_per_1m: 16.0,
-                    output_per_1m: 60.0
-                },
-            ],
-            bracket_pricing: true,
-        }),
-        CachingSupport::TieredWithWrites(TieredCachingWithWrites {
-            tiers: vec![
-                CachingTierWithWrites {
-                    max_tokens: Some(272_000),
-                    cache_write_per_1m: 10.0,
-                    cache_read_per_1m: 0.40
-                },
-                CachingTierWithWrites {
-                    max_tokens: None,
-                    cache_write_per_1m: 20.0,
-                    cache_read_per_1m: 0.80
-                },
-            ],
-            bracket_pricing: true,
-        }),
-        false
-    );
+    // OpenAI kept Astra's Standard rates and 272K cutoff for GPT-6.3.
+    // Keep separate entries so an override for one won't affect the other.
+    for model in ["gpt-6.2-astra", "gpt-6.3-astra"] {
+        add_model!(
+            model,
+            PricingStructure::Tiered(TieredPricing {
+                tiers: vec![
+                    PricingTier {
+                        max_tokens: Some(272_000),
+                        input_per_1m: 8.0,
+                        output_per_1m: 40.0
+                    },
+                    PricingTier {
+                        max_tokens: None,
+                        input_per_1m: 16.0,
+                        output_per_1m: 60.0
+                    },
+                ],
+                bracket_pricing: true,
+            }),
+            CachingSupport::TieredWithWrites(TieredCachingWithWrites {
+                tiers: vec![
+                    CachingTierWithWrites {
+                        max_tokens: Some(272_000),
+                        cache_write_per_1m: 10.0,
+                        cache_read_per_1m: 0.40
+                    },
+                    CachingTierWithWrites {
+                        max_tokens: None,
+                        cache_write_per_1m: 20.0,
+                        cache_read_per_1m: 0.80
+                    },
+                ],
+                bracket_pricing: true,
+            }),
+            false
+        );
+    }
 
     add_model!(
         "gpt-6-luna",
@@ -1824,21 +1828,8 @@ fn populate_defaults(
         0.40,
         30.0
     );
-    add_tiered_service_tier_pricing_with_cache_writes!(
-        "gpt-6.2-astra",
-        ServiceTier::Priority,
-        16.0,
-        20.0,
-        0.80,
-        80.0,
-        32.0,
-        40.0,
-        1.60,
-        120.0
-    );
-    // GPT-6.2 is listed under Batch but not Flex on the pricing page, so only
-    // Batch gets the 0.5x card. A Flex request (not offered for these models)
-    // falls back to Standard in `pricing_for_service_tier`.
+    // OpenAI offers Batch but not Flex for GPT-6.2 Sol and both Astra
+    // versions below. A Flex label falls back to Standard.
     add_tiered_service_tier_pricing_with_cache_writes!(
         "gpt-6.2-sol",
         ServiceTier::Batch,
@@ -1851,18 +1842,32 @@ fn populate_defaults(
         0.10,
         7.50
     );
-    add_tiered_service_tier_pricing_with_cache_writes!(
-        "gpt-6.2-astra",
-        ServiceTier::Batch,
-        4.0,
-        5.0,
-        0.20,
-        20.0,
-        8.0,
-        10.0,
-        0.40,
-        30.0
-    );
+    for model in ["gpt-6.2-astra", "gpt-6.3-astra"] {
+        add_tiered_service_tier_pricing_with_cache_writes!(
+            model,
+            ServiceTier::Priority,
+            16.0,
+            20.0,
+            0.80,
+            80.0,
+            32.0,
+            40.0,
+            1.60,
+            120.0
+        );
+        add_tiered_service_tier_pricing_with_cache_writes!(
+            model,
+            ServiceTier::Batch,
+            4.0,
+            5.0,
+            0.20,
+            20.0,
+            8.0,
+            10.0,
+            0.40,
+            30.0
+        );
+    }
     add_tiered_service_tier_pricing_with_cache_writes!(
         "gpt-6.1-terra",
         ServiceTier::Priority,
@@ -6185,22 +6190,20 @@ mod tests {
     }
 
     #[test]
-    fn gpt_6_2_uses_published_rates_across_contexts_and_service_tiers() {
-        // Same fixture as the GPT-6.1 Terra test above: 100K each of output,
-        // cache writes, and cache reads, plus 50K input in the short row (a
-        // 250K prompt, under 272K) or 200K input in the long row (400K).
-        //
-        // Sol matches GPT-6.1 Sol: $1.36 short, $2.82 long.
-        // Astra short: $0.40 + $4.00 + $1.00 + $0.04 = $5.44. Astra long:
-        // $3.20 + $6.00 + $2.00 + $0.08 = $11.28. Astra's cache read is 5% of
-        // input ($0.40), not GPT-6 Astra's 10%, so a plain 0.8x scaling of
-        // GPT-6 Astra would land $0.04 / $0.08 high here.
-        //
-        // Flex stays at 1.0x: OpenAI does not offer Flex for GPT-6.2, so no
-        // override exists and the calculator falls back to Standard.
-        for (model, short_standard, long_standard) in
-            [("gpt-6.2-sol", 1.36, 2.82), ("gpt-6.2-astra", 5.44, 11.28)]
-        {
+    fn gpt_6_2_and_6_3_use_published_rates_across_contexts_and_service_tiers() {
+        // With 100K cache writes and 100K cache reads, 72K uncached input puts
+        // the prompt at 272K. One more input token moves the whole request to
+        // long-context rates. Output doesn't count toward the cutoff.
+        // Astra short costs $0.576 + $4.00 + $1.00 + $0.04 = $5.616.
+        // Astra long costs $1.152016 + $6.00 + $2.00 + $0.08 = $9.232016.
+        // OpenAI offers Batch but not Flex for these models, so Splitrail
+        // uses Standard rates for usage labeled Flex.
+        for (model, short_standard, long_standard) in [
+            ("gpt-6.2-sol", 1.404, 2.308_004),
+            ("gpt-6.2-astra", 5.616, 9.232_016),
+            ("gpt-6.3-astra", 5.616, 9.232_016),
+            ("openai/gpt-6.3-astra", 5.616, 9.232_016),
+        ] {
             assert!(!is_model_estimated(model), "{model} is published");
 
             for (tier, multiplier) in [
@@ -6210,10 +6213,10 @@ mod tests {
                 (ServiceTier::Batch, 0.5),
             ] {
                 let short = calculate_total_cost_for_service_tier_at(
-                    model, tier, 50_000, 100_000, 100_000, 100_000, None,
+                    model, tier, 72_000, 100_000, 100_000, 100_000, None,
                 );
                 let long = calculate_total_cost_for_service_tier_at(
-                    model, tier, 200_000, 100_000, 100_000, 100_000, None,
+                    model, tier, 72_001, 100_000, 100_000, 100_000, None,
                 );
 
                 approx_eq(short, short_standard * multiplier);
