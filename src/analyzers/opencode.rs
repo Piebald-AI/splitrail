@@ -1048,8 +1048,7 @@ impl Analyzer for OpenCodeAnalyzer {
     ) -> Result<crate::types::AgenticCodingToolStats> {
         let messages = self.parse_sources_parallel(&sources);
 
-        let mut daily_stats = crate::utils::aggregate_by_date(&messages);
-        daily_stats.retain(|date, _| date != "unknown");
+        let daily_stats = crate::utils::aggregate_by_date(&messages);
         let num_conversations = daily_stats
             .values()
             .map(|stats| stats.conversations as u64)

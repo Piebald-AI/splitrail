@@ -845,10 +845,6 @@ fn compact_date_to_naive(date: CompactDate) -> Option<NaiveDate> {
 }
 
 fn format_month_for_display(month_key: &str) -> String {
-    if month_key == "unknown" {
-        return "Unknown".to_string();
-    }
-
     let mut parts = month_key.split('-');
     let Some(year) = parts.next().and_then(|part| part.parse::<i32>().ok()) else {
         return month_key.to_string();
@@ -872,10 +868,6 @@ fn format_month_for_display(month_key: &str) -> String {
 }
 
 fn format_week_for_display(week_key: &str) -> String {
-    if week_key == "unknown" {
-        return "Unknown".to_string();
-    }
-
     let Some((year, week)) = week_key.split_once("-W") else {
         return week_key.to_string();
     };
@@ -897,10 +889,6 @@ fn format_week_for_display(week_key: &str) -> String {
 }
 
 fn format_year_for_display(year_key: &str) -> String {
-    if year_key == "unknown" {
-        return "Unknown".to_string();
-    }
-
     let Some(year) = year_key.parse::<i32>().ok() else {
         return year_key.to_string();
     };
