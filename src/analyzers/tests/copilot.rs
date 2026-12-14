@@ -299,3 +299,24 @@ fn test_parse_copilot_session_log_jsonl() {
     assert_eq!(messages[5].stats.output_tokens, 0);
     assert_eq!(messages[5].model, None);
 }
+
+#[test]
+fn test_copilot_skips_json_superseded_by_jsonl() {
+    // VS Code leaves `<id>.json` behind when it moves a session to `<id>.jsonl`,
+    // and reads only the `.jsonl` file after that.
+    let dir = tempfile::tempdir().unwrap();
+    let chat_sessions = dir.path().join("chatSessions");
+    std::fs::create_dir(&chat_sessions).unwrap();
+    let flat_path = chat_sessions.join("session-1.json");
+    let log_path = chat_sessions.join("session-1.jsonl");
+    let flat = r#"{"version":3,"requests":[]}"#;
+    std::fs::write(&flat_path, flat).unwrap();
+
+    let analyzer = CopilotAnalyzer::new();
+    assert!(analyzer.is_valid_data_path(&flat_path));
+
+    let log = r#"{"kind":0,"v":{"version":3,"requests":[]}}"#;
+    std::fs::write(&log_path, log).unwrap();
+    assert!(!analyzer.is_valid_data_path(&flat_path));
+    assert!(analyzer.is_valid_data_path(&log_path));
+}

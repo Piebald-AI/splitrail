@@ -260,13 +260,24 @@ fn extract_file_operations(metadata: &CopilotMetadata) -> Stats {
 /// Chat sessions are stored as `chatSessions/<id>.json` (a single JSON document,
 /// VS Code before 1.109) or `chatSessions/<id>.jsonl` (an append-only mutation log,
 /// VS Code 1.109 and later, unless `chat.useLogSessionStorage` is turned off).
-fn is_chat_session_file_name(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext == "json" || ext == "jsonl")
-        && path
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|name| name == "chatSessions")
+///
+/// When a session from before 1.109 is written again, VS Code creates `<id>.jsonl`
+/// with the full session and leaves `<id>.json` in place, then reads only the
+/// `.jsonl` file from then on. Skip such a `.json` file so the session is not read
+/// twice.
+fn is_chat_session_file(path: &Path) -> bool {
+    let in_chat_sessions = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|name| name == "chatSessions");
+    if !in_chat_sessions {
+        return false;
+    }
+    match path.extension() {
+        Some(ext) if ext == "jsonl" => true,
+        Some(ext) if ext == "json" => !path.with_extension("jsonl").exists(),
+        _ => false,
+    }
 }
 
 /// Walks `path` (object keys and array indices) from `root`.
@@ -610,7 +621,7 @@ impl Analyzer for CopilotAnalyzer {
             .into_iter()
             .flat_map(|dir| WalkDir::new(dir).min_depth(3).max_depth(3).into_iter())
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file() && is_chat_session_file_name(e.path()))
+            .filter(|e| e.file_type().is_file() && is_chat_session_file(e.path()))
             .map(|e| DataSource {
                 path: e.into_path(),
             })
@@ -624,7 +635,7 @@ impl Analyzer for CopilotAnalyzer {
             .into_iter()
             .flat_map(|dir| WalkDir::new(dir).min_depth(3).max_depth(3).into_iter())
             .filter_map(|e| e.ok())
-            .any(|e| e.file_type().is_file() && is_chat_session_file_name(e.path()))
+            .any(|e| e.file_type().is_file() && is_chat_session_file(e.path()))
     }
 
     fn parse_source(&self, source: &DataSource) -> Result<Vec<ConversationMessage>> {
@@ -637,7 +648,7 @@ impl Analyzer for CopilotAnalyzer {
 
     fn is_valid_data_path(&self, path: &Path) -> bool {
         // Must be a .json or .jsonl file in a "chatSessions" directory
-        path.is_file() && is_chat_session_file_name(path)
+        path.is_file() && is_chat_session_file(path)
     }
 
     fn contribution_strategy(&self) -> ContributionStrategy {
