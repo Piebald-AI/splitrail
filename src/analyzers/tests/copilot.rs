@@ -221,3 +221,81 @@ fn test_parse_empty_copilot_session_without_optional_metadata_fields() {
         parse_copilot_session_file(&session_path).expect("empty sessions should parse cleanly");
     assert!(messages.is_empty());
 }
+
+#[test]
+fn test_parse_copilot_session_log_jsonl() {
+    // VS Code 1.109+ stores chat sessions as an append-only mutation log
+    // (`chatSessions/<id>.jsonl`): a full session on the first line, then
+    // set (1), push (2) and delete (3) entries against paths into it.
+    let dir = tempfile::tempdir().unwrap();
+    let chat_sessions = dir.path().join("chatSessions");
+    std::fs::create_dir(&chat_sessions).unwrap();
+    let session_path = chat_sessions.join("session-1.jsonl");
+
+    let lines = [
+        r#"{"kind":0,"v":{"version":3,"sessionId":"5f0c1d2e-0000-4000-8000-000000000001","creationDate":1780000000000,"requests":[{"requestId":"request_1","timestamp":1780000000000,"message":{"text":"Rename the helper","parts":[]},"modelId":"copilot/gpt-4o","response":[{"value":"Draft answer that gets replaced"}],"result":{"metadata":{"toolCallResults":{"call_1":{"content":[{"text":"stale tool output"}]}}}}}]}}"#,
+        // Replace the first response: truncate to 0 items, then append.
+        r#"{"kind":2,"k":["requests",0,"response"],"i":0,"v":[{"value":"Renamed it in two files."}]}"#,
+        // Delete the first request's result.
+        r#"{"kind":3,"k":["requests",0,"result"]}"#,
+        // A new request arrives before its response.
+        r#"{"kind":2,"k":["requests"],"v":[{"requestId":"request_2","timestamp":1780000060000,"message":{"text":"Now add a test","parts":[]},"modelId":"copilot/gpt-4o"}]}"#,
+        r#"{"kind":1,"k":["requests",1,"response"],"v":[{"value":"Added one test."}]}"#,
+        r#"{"kind":1,"k":["requests",1,"result"],"v":{"metadata":{"toolCallRounds":[{"response":"Looking at the file","toolCalls":[{"name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}]}]}}}"#,
+        // A request that never got a response.
+        r#"{"kind":2,"k":["requests"],"v":[{"requestId":"request_3","timestamp":1780000120000,"message":{"text":"And update the docs","parts":[]}}]}"#,
+        // A line cut off while VS Code was still writing it.
+        r#"{"kind":1,"k":["requests",1"#,
+    ];
+    let content = lines.join("\n") + "\n";
+    std::fs::write(&session_path, content).unwrap();
+
+    let analyzer = CopilotAnalyzer::new();
+    assert!(analyzer.is_valid_data_path(&session_path));
+
+    let messages =
+        parse_copilot_session_file(&session_path).expect("session log files should parse cleanly");
+    assert_eq!(messages.len(), 6);
+    let roles: Vec<MessageRole> = messages.iter().map(|m| m.role.clone()).collect();
+    assert_eq!(
+        roles,
+        [
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::User,
+            MessageRole::Assistant,
+        ]
+    );
+    let first_hash = &messages[0].conversation_hash;
+    assert!(messages.iter().all(|m| &m.conversation_hash == first_hash));
+
+    assert_eq!(
+        messages[1].stats.input_tokens,
+        count_tokens("Rename the helper")
+    );
+    assert_eq!(
+        messages[1].stats.output_tokens,
+        count_tokens("Renamed it in two files.")
+    );
+    assert_eq!(
+        messages[1].model,
+        extract_model_from_model_id("copilot/gpt-4o")
+    );
+
+    assert_eq!(
+        messages[3].stats.input_tokens,
+        count_tokens("Now add a test")
+    );
+    assert_eq!(
+        messages[3].stats.output_tokens,
+        count_tokens("Added one test.")
+            + count_tokens("Looking at the file")
+            + count_tokens("read_file")
+            + count_tokens(r#"{"path":"src/lib.rs"}"#)
+    );
+
+    assert_eq!(messages[5].stats.output_tokens, 0);
+    assert_eq!(messages[5].model, None);
+}
