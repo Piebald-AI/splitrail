@@ -362,7 +362,10 @@ fn replay_copilot_session_log(content: &[u8]) -> Result<simd_json::OwnedValue> {
             Some(1) => set_at_path(root, path, value),
             Some(2) => {
                 // Like VS Code, start from an empty array when there is none at `path`.
-                if !matches!(value_at_path(root, path), Some(simd_json::OwnedValue::Array(_))) {
+                if !matches!(
+                    value_at_path(root, path),
+                    Some(simd_json::OwnedValue::Array(_))
+                ) {
                     let empty = simd_json::OwnedValue::Array(Box::default());
                     set_at_path(root, path, Some(empty));
                 }
