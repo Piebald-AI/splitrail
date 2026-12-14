@@ -338,7 +338,11 @@ fn set_at_path(
 ///
 /// `path` is a list of object keys and array indices. VS Code rewrites the file with a
 /// fresh `kind` 0 entry when it compacts the log.
-fn replay_copilot_session_log(content: &[u8]) -> Result<simd_json::OwnedValue> {
+///
+/// Returns `None` while the file holds no complete `kind` 0 entry yet (just created,
+/// or the first line is still being written). That is not an error: failing the
+/// parse would send the live view to its full-reload fallback.
+fn replay_copilot_session_log(content: &[u8]) -> Option<simd_json::OwnedValue> {
     let mut state: Option<simd_json::OwnedValue> = None;
 
     for line in content.split(|byte| *byte == b'\n') {
@@ -362,7 +366,7 @@ fn replay_copilot_session_log(content: &[u8]) -> Result<simd_json::OwnedValue> {
         }
 
         let Some(root) = state.as_mut() else {
-            anyhow::bail!("Copilot session log does not start with a full session entry");
+            continue;
         };
         let path = match entry.get("k") {
             Some(simd_json::OwnedValue::Array(path)) => path.as_slice(),
@@ -394,7 +398,7 @@ fn replay_copilot_session_log(content: &[u8]) -> Result<simd_json::OwnedValue> {
         }
     }
 
-    state.context("Copilot session log has no entries")
+    state
 }
 
 // Parse a single Copilot chat session file
@@ -405,7 +409,9 @@ pub(crate) fn parse_copilot_session_file(session_file: &Path) -> Result<Vec<Conv
     let mut session_content = std::fs::read(session_file)?;
     if session_file.extension().is_some_and(|ext| ext == "jsonl") {
         // Rebuild the session from its mutation log, then parse it like a `.json` file.
-        let state = replay_copilot_session_log(&session_content)?;
+        let Some(state) = replay_copilot_session_log(&session_content) else {
+            return Ok(Vec::new());
+        };
         session_content = simd_json::to_vec(&state)?;
     }
     let session: CopilotChatSession = simd_json::from_slice(&mut session_content)

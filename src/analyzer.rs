@@ -666,6 +666,8 @@ impl AnalyzerRegistry {
 
         for superseded in analyzer.superseded_sources(changed_path) {
             self.remove_file_from_cache(analyzer_name, &superseded);
+            // Uploads parse every dirty path, so the replaced file must not stay there.
+            self.dirty_files_for_upload.remove(&superseded);
         }
 
         // Create Arc<str> once for this update

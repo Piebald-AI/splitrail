@@ -350,3 +350,60 @@ fn test_copilot_incremental_reload_replaces_superseded_json() {
         count_tokens("Rename the helper")
     );
 }
+
+#[test]
+fn test_copilot_incremental_reload_drops_superseded_json_from_upload_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat_sessions = dir.path().join("chatSessions");
+    std::fs::create_dir(&chat_sessions).unwrap();
+    let flat_path = chat_sessions.join("session-1.json");
+    let log_path = chat_sessions.join("session-1.jsonl");
+    let session = r#"{"version":3,"sessionId":"session-1","requests":[]}"#;
+    std::fs::write(&flat_path, session).unwrap();
+
+    let mut registry = crate::analyzer::AnalyzerRegistry::new();
+    registry.register(CopilotAnalyzer::new());
+    let name = "GitHub Copilot";
+    registry.reload_file_incremental(name, &flat_path).unwrap();
+
+    let log = format!(r#"{{"kind":0,"v":{session}}}"#);
+    std::fs::write(&log_path, log).unwrap();
+    registry.reload_file_incremental(name, &log_path).unwrap();
+
+    let dirty = registry.dirty_files_handle();
+    assert!(!dirty.contains_key(&flat_path));
+    assert!(dirty.contains_key(&log_path));
+}
+
+#[test]
+fn test_copilot_session_log_without_complete_first_entry_is_empty() {
+    // VS Code can be mid-way through writing the first line when the watcher fires.
+    // The reload must succeed (with nothing to count yet) instead of failing.
+    let dir = tempfile::tempdir().unwrap();
+    let chat_sessions = dir.path().join("chatSessions");
+    std::fs::create_dir(&chat_sessions).unwrap();
+    let log_path = chat_sessions.join("session-1.jsonl");
+    let partial = r#"{"kind":0,"v":{"version":3,"#;
+    std::fs::write(&log_path, partial).unwrap();
+
+    let messages = parse_copilot_session_file(&log_path).unwrap();
+    assert!(messages.is_empty());
+
+    let mut registry = crate::analyzer::AnalyzerRegistry::new();
+    registry.register(CopilotAnalyzer::new());
+    let name = "GitHub Copilot";
+    registry.reload_file_incremental(name, &log_path).unwrap();
+
+    let session = r#"{"version":3,"sessionId":"session-1","requests":[{"requestId":"request_1","timestamp":1780000000000,"message":{"text":"Rename the helper"},"response":[{"value":"Renamed it."}]}]}"#;
+    let log = format!(r#"{{"kind":0,"v":{session}}}"#);
+    std::fs::write(&log_path, log).unwrap();
+    registry.reload_file_incremental(name, &log_path).unwrap();
+
+    let view = registry.get_cached_view(name).expect("cached view");
+    let view = view.read();
+    assert_eq!(view.session_aggregates.len(), 1);
+    assert_eq!(
+        view.session_aggregates[0].stats.input_tokens,
+        count_tokens("Rename the helper")
+    );
+}
