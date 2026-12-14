@@ -319,4 +319,8 @@ fn test_copilot_skips_json_superseded_by_jsonl() {
     std::fs::write(&log_path, log).unwrap();
     assert!(!analyzer.is_valid_data_path(&flat_path));
     assert!(analyzer.is_valid_data_path(&log_path));
+
+    // The new `.jsonl` replaces the `.json` contribution the watcher may have
+    // cached, so a change must rebuild the analyzer instead of adding one file.
+    assert!(analyzer.requires_full_reload_for_source_change());
 }

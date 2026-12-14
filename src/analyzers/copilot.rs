@@ -654,6 +654,12 @@ impl Analyzer for CopilotAnalyzer {
     fn contribution_strategy(&self) -> ContributionStrategy {
         ContributionStrategy::SingleSession
     }
+
+    fn requires_full_reload_for_source_change(&self) -> bool {
+        // Creating `<id>.jsonl` retires `<id>.json` (see `is_chat_session_file`), so
+        // a change to one file can remove the contribution cached for the other.
+        true
+    }
 }
 
 #[cfg(test)]
