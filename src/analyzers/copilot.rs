@@ -438,9 +438,10 @@ pub(crate) fn parse_copilot_session_file(session_file: &Path) -> Result<Vec<Conv
     for (idx, request) in session.requests.iter().enumerate() {
         // Count only answered requests. A `.jsonl` log is written while a request is
         // still running, before VS Code sets its `result`, so its token estimate and
-        // prompt-derived session name are provisional until then. A `.json` request
-        // without a response failed the whole file before; skip just that request.
-        if request.result.is_none() && (is_log || request.response.is_empty()) {
+        // prompt-derived session name are provisional until then. A request with no
+        // response at all (cancelled before any output) is skipped in both formats;
+        // in a `.json` file it used to fail the whole file.
+        if request.response.is_empty() || (is_log && request.result.is_none()) {
             continue;
         }
 
