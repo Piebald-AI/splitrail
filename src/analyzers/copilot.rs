@@ -655,10 +655,14 @@ impl Analyzer for CopilotAnalyzer {
         ContributionStrategy::SingleSession
     }
 
-    fn requires_full_reload_for_source_change(&self) -> bool {
-        // Creating `<id>.jsonl` retires `<id>.json` (see `is_chat_session_file`), so
-        // a change to one file can remove the contribution cached for the other.
-        true
+    fn superseded_sources(&self, path: &Path) -> Vec<PathBuf> {
+        // Once `<id>.jsonl` exists, VS Code no longer reads `<id>.json` (see
+        // `is_chat_session_file`), so its cached contribution must go.
+        if path.extension().is_some_and(|ext| ext == "jsonl") && is_chat_session_file(path) {
+            vec![path.with_extension("json")]
+        } else {
+            Vec::new()
+        }
     }
 }
 

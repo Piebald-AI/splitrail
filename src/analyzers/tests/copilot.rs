@@ -319,8 +319,34 @@ fn test_copilot_skips_json_superseded_by_jsonl() {
     std::fs::write(&log_path, log).unwrap();
     assert!(!analyzer.is_valid_data_path(&flat_path));
     assert!(analyzer.is_valid_data_path(&log_path));
+}
 
-    // The new `.jsonl` replaces the `.json` contribution the watcher may have
-    // cached, so a change must rebuild the analyzer instead of adding one file.
-    assert!(analyzer.requires_full_reload_for_source_change());
+#[test]
+fn test_copilot_incremental_reload_replaces_superseded_json() {
+    // The live view caches `<id>.json`; VS Code then writes `<id>.jsonl` for the
+    // same session. The session must be counted once, from the `.jsonl` file.
+    let dir = tempfile::tempdir().unwrap();
+    let chat_sessions = dir.path().join("chatSessions");
+    std::fs::create_dir(&chat_sessions).unwrap();
+    let flat_path = chat_sessions.join("session-1.json");
+    let log_path = chat_sessions.join("session-1.jsonl");
+    let session = r#"{"version":3,"sessionId":"session-1","requests":[{"requestId":"request_1","timestamp":1780000000000,"message":{"text":"Rename the helper"},"response":[{"value":"Renamed it."}]}]}"#;
+    std::fs::write(&flat_path, session).unwrap();
+
+    let mut registry = crate::analyzer::AnalyzerRegistry::new();
+    registry.register(CopilotAnalyzer::new());
+    let name = "GitHub Copilot";
+    registry.reload_file_incremental(name, &flat_path).unwrap();
+
+    let log = format!(r#"{{"kind":0,"v":{session}}}"#);
+    std::fs::write(&log_path, log).unwrap();
+    registry.reload_file_incremental(name, &log_path).unwrap();
+
+    let view = registry.get_cached_view(name).expect("cached view");
+    let view = view.read();
+    assert_eq!(view.session_aggregates.len(), 1);
+    assert_eq!(
+        view.session_aggregates[0].stats.input_tokens,
+        count_tokens("Rename the helper")
+    );
 }

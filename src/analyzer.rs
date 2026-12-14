@@ -265,6 +265,13 @@ pub trait Analyzer: Send + Sync {
         false
     }
 
+    /// Other source paths whose contributions are replaced when `path` changes, for
+    /// example an older file the tool stops reading once a newer file exists.
+    /// Incremental reloads drop their cached contributions before adding `path`.
+    fn superseded_sources(&self, _path: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Get stats with pre-discovered sources (avoids double discovery).
     /// Default implementation parses sources in parallel via `parse_sources_parallel()`.
     /// Override for analyzers with complex cross-file logic (e.g., claude_code).
@@ -656,6 +663,10 @@ impl AnalyzerRegistry {
 
         // Mark file as dirty for incremental upload (only for valid data paths)
         self.mark_file_dirty(analyzer_name, changed_path);
+
+        for superseded in analyzer.superseded_sources(changed_path) {
+            self.remove_file_from_cache(analyzer_name, &superseded);
+        }
 
         // Create Arc<str> once for this update
         let analyzer_name_arc: Arc<str> = Arc::from(analyzer_name);
