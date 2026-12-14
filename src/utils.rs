@@ -195,10 +195,6 @@ pub fn format_number_fit(
 }
 
 pub fn format_date_for_display(date: &str) -> String {
-    if date == "unknown" {
-        return "Unknown".to_string();
-    }
-
     if let Ok(parsed) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
         // Format with non-padded month and day
         let month = parsed.month();

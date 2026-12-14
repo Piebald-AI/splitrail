@@ -239,7 +239,6 @@ fn test_format_number_plain() {
 
 #[test]
 fn test_format_date_for_display() {
-    assert_eq!(format_date_for_display("unknown"), "Unknown");
     assert_eq!(format_date_for_display("invalid"), "invalid");
 
     // Test a specific past date

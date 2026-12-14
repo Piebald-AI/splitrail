@@ -1075,16 +1075,13 @@ fn test_aggregate_daily_stats_by_year_rolls_up_years() {
 
 #[test]
 fn test_format_month_for_display_formats_month_and_year() {
-    assert_eq!(format_month_for_display("unknown"), "Unknown");
     assert_eq!(format_month_for_display("invalid"), "invalid");
     assert_eq!(format_month_for_display("2025-02"), "2/2025");
 }
 
 #[test]
 fn test_format_week_and_year_for_display() {
-    assert_eq!(format_week_for_display("unknown"), "Unknown");
     assert_eq!(format_week_for_display("1999-W02"), "1999-W02");
-    assert_eq!(format_year_for_display("unknown"), "Unknown");
     assert_eq!(format_year_for_display("1999"), "1999");
 }
 

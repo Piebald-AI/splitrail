@@ -28,8 +28,7 @@ impl MultiSessionContribution {
     /// Takes `Arc<str>` for analyzer_name to avoid allocating a new String per session.
     pub fn from_messages(messages: &[ConversationMessage], analyzer_name: Arc<str>) -> Self {
         let session_aggregates = aggregate_sessions_from_messages(messages, analyzer_name);
-        let mut daily_stats = aggregate_by_date(messages);
-        daily_stats.retain(|date, _| date != "unknown");
+        let daily_stats = aggregate_by_date(messages);
 
         let conversation_count = session_aggregates.len() as u64;
 
