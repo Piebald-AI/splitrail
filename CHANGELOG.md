@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.13.2] - 2026-12-14
+- Read VS Code Copilot chat sessions stored as .jsonl logs (#319) - @yashgupta-11
+- Remove the leftover "unknown" date handling (#318) - @yashgupta-11
+- Skip re-emitted Codex token_count events (#314) - @logwright
+- Warn when Claude Code may delete older usage history (#313) - @logwright
+- fix: price MiniMax M4 usage in the built-in model registry (#315) - @octo-patch
+- Add GPT-6.3 Astra pricing (#317) - @mike1858
+- Count DeepSeek cache reads inside input tokens (#310) - @mike1858
+- Price DeepSeek V4.1 Flash 1017 as DeepSeek Flash (#309) - @mike1858
+- Price Sonnet 5.5 cache reads at $0.10 and cite the pricing page for 5.5 models (#312) - @mike1858
+- Update serde_json to 1.0.157 to fix cargo audit (#316) - @mike1858
+- Update url to 2.5.9 for RUSTSEC-2026-0592 (#311) - @mike1858
+
 ## [3.13.1] - 2026-11-17
 - Add GPT-6.2 Sol and Astra pricing (#306) - @mike1858
 - Fix main's CI: update quinn-udp for RUSTSEC-2026-0538 and satisfy nightly clippy (#307) - @mike1858
