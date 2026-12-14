@@ -407,7 +407,8 @@ pub(crate) fn parse_copilot_session_file(session_file: &Path) -> Result<Vec<Conv
 
     // Read and parse the session file
     let mut session_content = std::fs::read(session_file)?;
-    if session_file.extension().is_some_and(|ext| ext == "jsonl") {
+    let is_log = session_file.extension().is_some_and(|ext| ext == "jsonl");
+    if is_log {
         // Rebuild the session from its mutation log, then parse it like a `.json` file.
         let Some(state) = replay_copilot_session_log(&session_content) else {
             return Ok(Vec::new());
@@ -435,6 +436,14 @@ pub(crate) fn parse_copilot_session_file(session_file: &Path) -> Result<Vec<Conv
 
     // Process each request-response pair
     for (idx, request) in session.requests.iter().enumerate() {
+        // Count only answered requests. A `.jsonl` log is written while a request is
+        // still running, before VS Code sets its `result`, so its token estimate and
+        // prompt-derived session name are provisional until then. A `.json` request
+        // without a response failed the whole file before; skip just that request.
+        if request.result.is_none() && (is_log || request.response.is_empty()) {
+            continue;
+        }
+
         // Extract model from model_id or result metadata
         let model = request
             .model_id

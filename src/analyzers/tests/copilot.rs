@@ -236,13 +236,13 @@ fn test_parse_copilot_session_log_jsonl() {
         r#"{"kind":0,"v":{"version":3,"sessionId":"5f0c1d2e-0000-4000-8000-000000000001","creationDate":1780000000000,"requests":[{"requestId":"request_1","timestamp":1780000000000,"message":{"text":"Rename the helper","parts":[]},"modelId":"copilot/gpt-4o","response":[{"value":"Draft answer that gets replaced"}],"result":{"metadata":{"toolCallResults":{"call_1":{"content":[{"text":"stale tool output"}]}}}}}]}}"#,
         // Replace the first response: truncate to 0 items, then append.
         r#"{"kind":2,"k":["requests",0,"response"],"i":0,"v":[{"value":"Renamed it in two files."}]}"#,
-        // Delete the first request's result.
-        r#"{"kind":3,"k":["requests",0,"result"]}"#,
+        // Delete the first request's tool results.
+        r#"{"kind":3,"k":["requests",0,"result","metadata","toolCallResults"]}"#,
         // A new request arrives before its response.
         r#"{"kind":2,"k":["requests"],"v":[{"requestId":"request_2","timestamp":1780000060000,"message":{"text":"Now add a test","parts":[]},"modelId":"copilot/gpt-4o"}]}"#,
         r#"{"kind":1,"k":["requests",1,"response"],"v":[{"value":"Added one test."}]}"#,
         r#"{"kind":1,"k":["requests",1,"result"],"v":{"metadata":{"toolCallRounds":[{"response":"Looking at the file","toolCalls":[{"name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}]}]}}}"#,
-        // A request that never got a response.
+        // A request that is still running: no response and no result yet.
         r#"{"kind":2,"k":["requests"],"v":[{"requestId":"request_3","timestamp":1780000120000,"message":{"text":"And update the docs","parts":[]}}]}"#,
         // A line cut off while VS Code was still writing it.
         r#"{"kind":1,"k":["requests",1"#,
@@ -255,13 +255,11 @@ fn test_parse_copilot_session_log_jsonl() {
 
     let messages =
         parse_copilot_session_file(&session_path).expect("session log files should parse cleanly");
-    assert_eq!(messages.len(), 6);
+    assert_eq!(messages.len(), 4);
     let roles: Vec<MessageRole> = messages.iter().map(|m| m.role.clone()).collect();
     assert_eq!(
         roles,
         [
-            MessageRole::User,
-            MessageRole::Assistant,
             MessageRole::User,
             MessageRole::Assistant,
             MessageRole::User,
@@ -295,9 +293,10 @@ fn test_parse_copilot_session_log_jsonl() {
             + count_tokens("read_file")
             + count_tokens(r#"{"path":"src/lib.rs"}"#)
     );
-
-    assert_eq!(messages[5].stats.output_tokens, 0);
-    assert_eq!(messages[5].model, None);
+    // The running request neither adds messages nor names the session.
+    for message in &messages {
+        assert_eq!(message.session_name.as_deref(), Some("Rename the helper"));
+    }
 }
 
 #[test]
@@ -330,7 +329,7 @@ fn test_copilot_incremental_reload_replaces_superseded_json() {
     std::fs::create_dir(&chat_sessions).unwrap();
     let flat_path = chat_sessions.join("session-1.json");
     let log_path = chat_sessions.join("session-1.jsonl");
-    let session = r#"{"version":3,"sessionId":"session-1","requests":[{"requestId":"request_1","timestamp":1780000000000,"message":{"text":"Rename the helper"},"response":[{"value":"Renamed it."}]}]}"#;
+    let session = r#"{"version":3,"sessionId":"session-1","requests":[{"requestId":"request_1","timestamp":1780000000000,"message":{"text":"Rename the helper"},"response":[{"value":"Renamed it."}],"result":{}}]}"#;
     std::fs::write(&flat_path, session).unwrap();
 
     let mut registry = crate::analyzer::AnalyzerRegistry::new();
@@ -394,7 +393,7 @@ fn test_copilot_session_log_without_complete_first_entry_is_empty() {
     let name = "GitHub Copilot";
     registry.reload_file_incremental(name, &log_path).unwrap();
 
-    let session = r#"{"version":3,"sessionId":"session-1","requests":[{"requestId":"request_1","timestamp":1780000000000,"message":{"text":"Rename the helper"},"response":[{"value":"Renamed it."}]}]}"#;
+    let session = r#"{"version":3,"sessionId":"session-1","requests":[{"requestId":"request_1","timestamp":1780000000000,"message":{"text":"Rename the helper"},"response":[{"value":"Renamed it."}],"result":{}}]}"#;
     let log = format!(r#"{{"kind":0,"v":{session}}}"#);
     std::fs::write(&log_path, log).unwrap();
     registry.reload_file_incremental(name, &log_path).unwrap();
