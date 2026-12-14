@@ -349,21 +349,6 @@ pub fn aggregate_by_date(entries: &[ConversationMessage]) -> BTreeMap<String, Da
     daily_stats
 }
 
-/// Filters messages to only include those created after a specific date
-pub async fn get_messages_later_than(
-    date: i64,
-    messages: Vec<ConversationMessage>,
-) -> Result<Vec<ConversationMessage>> {
-    let mut messages_later_than_date = Vec::new();
-    for msg in messages {
-        if msg.date.timestamp_millis() >= date {
-            messages_later_than_date.push(msg);
-        }
-    }
-
-    Ok(messages_later_than_date)
-}
-
 /// Filters messages to only include those with zero (or near-zero) cost
 pub fn filter_zero_cost_messages(messages: Vec<ConversationMessage>) -> Vec<ConversationMessage> {
     const EPSILON: f64 = 1e-10;

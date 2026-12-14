@@ -300,6 +300,62 @@ fn test_parse_copilot_session_log_jsonl() {
 }
 
 #[test]
+fn copilot_completion_after_a_newer_upload() {
+    use crate::config::UploadState;
+    let mut state = UploadState::default();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("chatSessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let path = sessions.join("slow.jsonl");
+    let pending = r#"{"kind":0,"v":{"version":3,"sessionId":"slow","requests":[{"requestId":"r","timestamp":1000,"message":{"text":"Test"},"response":[{"value":"Done"}]}]}}"#;
+    std::fs::write(&path, pending).unwrap();
+    let mut registry = crate::analyzer::AnalyzerRegistry::new();
+    registry.register(CopilotAnalyzer::new());
+    let name = "GitHub Copilot";
+    registry.reload_file_incremental(name, &path).unwrap();
+    assert!(
+        registry
+            .load_messages_for_upload(&state, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Another session uploaded a request dated 1500 while this one was running.
+    // Its success mustn't hide the two messages that only now have final usage.
+    let fast = sessions.join("fast.jsonl");
+    std::fs::write(
+        &fast,
+        pending
+            .replace("slow", "fast")
+            .replace("1000", "1500")
+            .replace("\"response\"", "\"result\":{},\"response\""),
+    )
+    .unwrap();
+    let newer = parse_copilot_session_file(&fast).unwrap();
+    state.record_chunk(&[&newer[0], &newer[1]]);
+    assert_eq!(state.last_date_uploaded, 1501);
+    let result = r#"{"kind":1,"k":["requests",0,"result"],"v":{}}"#;
+    std::fs::write(&path, format!("{pending}\n{result}\n")).unwrap();
+    registry.reload_file_incremental(name, &path).unwrap();
+    let parsed = parse_copilot_session_file(&path).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].date.timestamp_millis(), 1000);
+    let live = registry.load_messages_for_upload(&state, None).unwrap();
+    assert_eq!(live.len(), 2);
+
+    // A retry after a restart must include only the half of the pair that didn't
+    // reach Cloud, even when the chunk ended between two identical timestamps.
+    state.record_chunk(&[&parsed[0]]);
+    crate::config::set_test_state_path(dir.path().join("state.toml"));
+    state.save().unwrap();
+    let restarted = UploadState::load().unwrap();
+    assert!(!restarted.needs_upload(&parsed[0]));
+    assert!(restarted.needs_upload(&parsed[1]));
+    assert!(!restarted.needs_upload(&newer[1]));
+    assert_eq!(restarted.last_date_uploaded, 1501);
+}
+
+#[test]
 fn test_copilot_skips_json_superseded_by_jsonl() {
     // VS Code leaves `<id>.json` behind when it moves a session to `<id>.jsonl`,
     // and reads only the `.jsonl` file after that.
@@ -348,6 +404,15 @@ fn test_copilot_incremental_reload_replaces_superseded_json() {
         view.session_aggregates[0].stats.input_tokens,
         count_tokens("Rename the helper")
     );
+    drop(view);
+
+    // When the log goes away, a fresh scan uses the original JSON again.
+    // The live totals should match without needing another write to that file.
+    std::fs::remove_file(&log_path).unwrap();
+    assert!(CopilotAnalyzer::new().is_valid_data_path(&flat_path));
+    assert!(registry.remove_file_from_cache(name, &log_path));
+    let restored = registry.get_cached_view(name).unwrap();
+    assert_eq!(restored.read().session_aggregates.len(), 1);
 }
 
 #[test]
