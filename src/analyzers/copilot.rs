@@ -75,6 +75,9 @@ struct CopilotChatSession {
 struct CopilotRequest {
     request_id: String,
     message: CopilotMessage,
+    // A request that has not been answered yet (still streaming, or cancelled before
+    // any output) has no `response` key in the session log.
+    #[serde(default)]
     response: Vec<CopilotResponsePart>,
     #[serde(default)]
     result: Option<CopilotResult>,
@@ -254,12 +257,164 @@ fn extract_file_operations(metadata: &CopilotMetadata) -> Stats {
     stats
 }
 
+/// Chat sessions are stored as `chatSessions/<id>.json` (a single JSON document,
+/// VS Code before 1.109) or `chatSessions/<id>.jsonl` (an append-only mutation log,
+/// VS Code 1.109 and later, unless `chat.useLogSessionStorage` is turned off).
+///
+/// When a session from before 1.109 is written again, VS Code creates `<id>.jsonl`
+/// with the full session and leaves `<id>.json` in place, then reads only the
+/// `.jsonl` file from then on. Skip such a `.json` file so the session is not read
+/// twice.
+fn is_chat_session_file(path: &Path) -> bool {
+    let in_chat_sessions = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|name| name == "chatSessions");
+    if !in_chat_sessions {
+        return false;
+    }
+    match path.extension() {
+        Some(ext) if ext == "jsonl" => true,
+        Some(ext) if ext == "json" => !path.with_extension("jsonl").exists(),
+        _ => false,
+    }
+}
+
+/// Walks `path` (object keys and array indices) from `root`.
+fn value_at_path<'a>(
+    root: &'a mut simd_json::OwnedValue,
+    path: &[simd_json::OwnedValue],
+) -> Option<&'a mut simd_json::OwnedValue> {
+    let mut current = root;
+    for key in path {
+        current = match (current, key) {
+            (simd_json::OwnedValue::Object(map), simd_json::OwnedValue::String(key)) => {
+                map.get_mut(key.as_str())?
+            }
+            (simd_json::OwnedValue::Array(items), key) => items.get_mut(key.as_usize()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// Sets (or, with `None`, removes) the value at `path`.
+fn set_at_path(
+    root: &mut simd_json::OwnedValue,
+    path: &[simd_json::OwnedValue],
+    value: Option<simd_json::OwnedValue>,
+) {
+    let Some((last, parent_path)) = path.split_last() else {
+        return;
+    };
+    let Some(parent) = value_at_path(root, parent_path) else {
+        return;
+    };
+    match (parent, last) {
+        (simd_json::OwnedValue::Object(map), simd_json::OwnedValue::String(key)) => {
+            if let Some(value) = value {
+                map.insert(key.clone(), value);
+            } else {
+                map.remove(key.as_str());
+            }
+        }
+        (simd_json::OwnedValue::Array(items), key) => {
+            if let Some(slot) = key.as_usize().and_then(|idx| items.get_mut(idx)) {
+                *slot = value.unwrap_or_default();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rebuilds the session object from a `.jsonl` chat session log, the same way VS Code
+/// reads it back (`ObjectMutationLog.read` in VS Code's `objectMutationLog.ts`).
+/// Each line is one entry:
+/// - `{"kind":0,"v":<session>}`: the complete session, always the first entry
+/// - `{"kind":1,"k":<path>,"v":<value>}`: replace the value at `path`
+/// - `{"kind":2,"k":<path>,"v":[...],"i":<n>}`: truncate the array at `path` to `n`
+///   items when `i` is present, then append the items in `v` (if any)
+/// - `{"kind":3,"k":<path>}`: delete the value at `path`
+///
+/// `path` is a list of object keys and array indices. VS Code rewrites the file with a
+/// fresh `kind` 0 entry when it compacts the log.
+///
+/// Returns `None` while the file holds no complete `kind` 0 entry yet (just created,
+/// or the first line is still being written). That is not an error: failing the
+/// parse would send the live view to its full-reload fallback.
+fn replay_copilot_session_log(content: &[u8]) -> Option<simd_json::OwnedValue> {
+    let mut state: Option<simd_json::OwnedValue> = None;
+
+    for line in content.split(|byte| *byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let mut line = line.to_vec();
+        // VS Code appends to the file while a chat is running, so the last line can be
+        // cut off mid-write. Skip lines that do not parse rather than losing the session.
+        let Ok(simd_json::OwnedValue::Object(mut entry)) = simd_json::to_owned_value(&mut line)
+        else {
+            continue;
+        };
+
+        let kind = entry.get("kind").and_then(|kind| kind.as_u64());
+        let value = entry.remove("v");
+
+        if kind == Some(0) {
+            state = value;
+            continue;
+        }
+
+        let Some(root) = state.as_mut() else {
+            continue;
+        };
+        let path = match entry.get("k") {
+            Some(simd_json::OwnedValue::Array(path)) => path.as_slice(),
+            _ => continue,
+        };
+
+        match kind {
+            Some(1) => set_at_path(root, path, value),
+            Some(2) => {
+                // Like VS Code, start from an empty array when there is none at `path`.
+                if !matches!(
+                    value_at_path(root, path),
+                    Some(simd_json::OwnedValue::Array(_))
+                ) {
+                    let empty = simd_json::OwnedValue::Array(Box::default());
+                    set_at_path(root, path, Some(empty));
+                }
+                if let Some(simd_json::OwnedValue::Array(items)) = value_at_path(root, path) {
+                    if let Some(start) = entry.get("i").and_then(|i| i.as_usize()) {
+                        items.truncate(start);
+                    }
+                    if let Some(simd_json::OwnedValue::Array(new_items)) = value {
+                        items.extend(*new_items);
+                    }
+                }
+            }
+            Some(3) => set_at_path(root, path, None),
+            _ => {}
+        }
+    }
+
+    state
+}
+
 // Parse a single Copilot chat session file
 pub(crate) fn parse_copilot_session_file(session_file: &Path) -> Result<Vec<ConversationMessage>> {
     let project_hash = extract_and_hash_project_id_copilot(session_file);
 
     // Read and parse the session file
-    let mut session_content = std::fs::read_to_string(session_file)?.into_bytes();
+    let mut session_content = std::fs::read(session_file)?;
+    let is_log = session_file.extension().is_some_and(|ext| ext == "jsonl");
+    if is_log {
+        // Rebuild the session from its mutation log, then parse it like a `.json` file.
+        let Some(state) = replay_copilot_session_log(&session_content) else {
+            return Ok(Vec::new());
+        };
+        session_content = simd_json::to_vec(&state)?;
+    }
     let session: CopilotChatSession = simd_json::from_slice(&mut session_content)
         .context("Failed to parse Copilot session file")?;
 
@@ -281,6 +436,15 @@ pub(crate) fn parse_copilot_session_file(session_file: &Path) -> Result<Vec<Conv
 
     // Process each request-response pair
     for (idx, request) in session.requests.iter().enumerate() {
+        // Count only answered requests. A `.jsonl` log is written while a request is
+        // still running, before VS Code sets its `result`, so its token estimate and
+        // prompt-derived session name are provisional until then. A request with no
+        // response at all (cancelled before any output) is skipped in both formats;
+        // in a `.json` file it used to fail the whole file.
+        if request.response.is_empty() || (is_log && request.result.is_none()) {
+            continue;
+        }
+
         // Extract model from model_id or result metadata
         let model = request
             .model_id
@@ -459,7 +623,9 @@ impl Analyzer for CopilotAnalyzer {
 
             // macOS paths for all VSCode forks
             for fork in COPILOT_VSCODE_FORKS {
-                patterns.push(format!("{home_str}/Library/Application Support/{fork}/User/workspaceStorage/*/chatSessions/*.json"));
+                for ext in ["json", "jsonl"] {
+                    patterns.push(format!("{home_str}/Library/Application Support/{fork}/User/workspaceStorage/*/chatSessions/*.{ext}"));
+                }
             }
         }
 
@@ -471,14 +637,7 @@ impl Analyzer for CopilotAnalyzer {
             .into_iter()
             .flat_map(|dir| WalkDir::new(dir).min_depth(3).max_depth(3).into_iter())
             .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_type().is_file()
-                    && e.path().extension().is_some_and(|ext| ext == "json")
-                    && e.path()
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .is_some_and(|name| name == "chatSessions")
-            })
+            .filter(|e| e.file_type().is_file() && is_chat_session_file(e.path()))
             .map(|e| DataSource {
                 path: e.into_path(),
             })
@@ -492,14 +651,7 @@ impl Analyzer for CopilotAnalyzer {
             .into_iter()
             .flat_map(|dir| WalkDir::new(dir).min_depth(3).max_depth(3).into_iter())
             .filter_map(|e| e.ok())
-            .any(|e| {
-                e.file_type().is_file()
-                    && e.path().extension().is_some_and(|ext| ext == "json")
-                    && e.path()
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .is_some_and(|name| name == "chatSessions")
-            })
+            .any(|e| e.file_type().is_file() && is_chat_session_file(e.path()))
     }
 
     fn parse_source(&self, source: &DataSource) -> Result<Vec<ConversationMessage>> {
@@ -511,17 +663,22 @@ impl Analyzer for CopilotAnalyzer {
     }
 
     fn is_valid_data_path(&self, path: &Path) -> bool {
-        // Must be a .json file in a "chatSessions" directory
-        path.is_file()
-            && path.extension().is_some_and(|ext| ext == "json")
-            && path
-                .parent()
-                .and_then(|p| p.file_name())
-                .is_some_and(|name| name == "chatSessions")
+        // Must be a .json or .jsonl file in a "chatSessions" directory
+        path.is_file() && is_chat_session_file(path)
     }
 
     fn contribution_strategy(&self) -> ContributionStrategy {
         ContributionStrategy::SingleSession
+    }
+
+    fn superseded_sources(&self, path: &Path) -> Vec<PathBuf> {
+        // Once `<id>.jsonl` exists, VS Code no longer reads `<id>.json` (see
+        // `is_chat_session_file`), so its cached contribution must go.
+        if path.extension().is_some_and(|ext| ext == "jsonl") && is_chat_session_file(path) {
+            vec![path.with_extension("json")]
+        } else {
+            Vec::new()
+        }
     }
 }
 

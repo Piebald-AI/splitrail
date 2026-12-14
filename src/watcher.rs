@@ -294,8 +294,8 @@ impl RealtimeStatsManager {
         // Mark upload as in progress
         *self.upload_in_progress.lock() = true;
 
-        let last_date_uploaded = match UploadState::load() {
-            Ok(state) => state.last_date_uploaded,
+        let upload_state = match UploadState::load() {
+            Ok(state) => state,
             Err(e) => {
                 eprintln!("Failed to load upload state: {e:#}");
                 *self.upload_in_progress.lock() = false;
@@ -307,7 +307,7 @@ impl RealtimeStatsManager {
         // This avoids loading all historical data into memory
         let messages = match self
             .registry
-            .load_messages_for_upload(last_date_uploaded, full_reload_messages)
+            .load_messages_for_upload(&upload_state, full_reload_messages)
         {
             Ok(msgs) => msgs,
             Err(_) => {

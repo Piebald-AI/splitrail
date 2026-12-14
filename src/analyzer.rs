@@ -265,6 +265,13 @@ pub trait Analyzer: Send + Sync {
         false
     }
 
+    /// Other source paths whose contributions are replaced when `path` changes, for
+    /// example an older file the tool stops reading once a newer file exists.
+    /// Incremental reloads drop their cached contributions before adding `path`.
+    fn superseded_sources(&self, _path: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// Get stats with pre-discovered sources (avoids double discovery).
     /// Default implementation parses sources in parallel via `parse_sources_parallel()`.
     /// Override for analyzers with complex cross-file logic (e.g., claude_code).
@@ -655,6 +662,12 @@ impl AnalyzerRegistry {
         // Mark file as dirty for incremental upload (only for valid data paths)
         self.mark_file_dirty(analyzer_name, changed_path);
 
+        for superseded in analyzer.superseded_sources(changed_path) {
+            self.drop_contribution(analyzer_name, &superseded);
+            // Uploads parse every dirty path, so the replaced file must not stay there.
+            self.dirty_files_for_upload.remove(&superseded);
+        }
+
         // Create Arc<str> once for this update
         let analyzer_name_arc: Arc<str> = Arc::from(analyzer_name);
 
@@ -776,10 +789,25 @@ impl AnalyzerRegistry {
         }
     }
 
-    /// Remove a file from the cache and update the view (for file deletion events).
-    /// Returns true if the file was found and removed.
-    /// Also marks the file as dirty for upload if it was in the cache.
+    /// Restore any source hidden by a deleted log. Return false to request a full
+    /// reload if the file wasn't cached or its replacement couldn't be read.
     pub fn remove_file_from_cache(&self, analyzer_name: &str, path: &std::path::Path) -> bool {
+        let removed = self.drop_contribution(analyzer_name, path);
+        if let Some(analyzer) = self.get_analyzer_by_display_name(analyzer_name) {
+            for sibling in analyzer.superseded_sources(path) {
+                // A delete event can arrive after a rewrite. Only restore the old
+                // file if discovery would select it now, just as on startup.
+                if analyzer.is_valid_data_path(&sibling) {
+                    return self
+                        .reload_file_incremental(analyzer_name, &sibling)
+                        .is_ok();
+                }
+            }
+        }
+        removed
+    }
+
+    fn drop_contribution(&self, analyzer_name: &str, path: &Path) -> bool {
         self.remove_source_state(analyzer_name, path);
 
         let path_hash = PathHash::new(path);
@@ -881,11 +909,11 @@ impl AnalyzerRegistry {
     }
 
     /// Load messages from dirty files for incremental upload.
-    /// Returns messages filtered to only those created since last_upload_timestamp.
+    /// Use saved upload progress so late Copilot responses are eligible on the next change.
     /// Returns empty vec if no dirty files are tracked.
     pub fn load_messages_for_upload(
         &self,
-        last_upload_timestamp: i64,
+        upload_state: &crate::config::UploadState,
         full_reload_messages: Option<(String, Vec<ConversationMessage>)>,
     ) -> Result<Vec<ConversationMessage>> {
         if self.dirty_files_for_upload.is_empty() {
@@ -919,13 +947,10 @@ impl AnalyzerRegistry {
         }
         all_messages = crate::utils::deduplicate_by_global_hash(all_messages);
 
-        // Filter by timestamp
-        let messages_later_than: Vec<_> = all_messages
+        Ok(all_messages
             .into_iter()
-            .filter(|msg| msg.date.timestamp_millis() >= last_upload_timestamp)
-            .collect();
-
-        Ok(messages_later_than)
+            .filter(|m| upload_state.needs_upload(m))
+            .collect())
     }
 }
 
@@ -1479,7 +1504,9 @@ mod tests {
         let registry = AnalyzerRegistry::new();
 
         // No analyzers, no dirty files - should return empty
-        let messages = registry.load_messages_for_upload(0, None).expect("load");
+        let messages = registry
+            .load_messages_for_upload(&Default::default(), None)
+            .expect("load");
         assert!(messages.is_empty());
     }
 

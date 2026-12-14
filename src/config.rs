@@ -1,5 +1,6 @@
 use crate::models::ModelInfo;
 use crate::otel::OtelConfig;
+use crate::types::{Application, ConversationMessage};
 use crate::utils::LogLevel;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,13 @@ pub struct UploadState {
     /// Whether Claude transcripts were uploaded after subagent discovery was introduced.
     #[serde(default)]
     pub claude_subagent_backfill_completed: bool,
+    /// Keep the cutoff from before the first upload with Copilot tracking. Upgrading
+    /// shouldn't silently upload older history, even if a different tool uploads first.
+    #[serde(default)]
+    copilot_since: Option<i64>,
+    /// Only store hashes, since a chat's name can contain the start of a prompt.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    copilot_uploaded: std::collections::BTreeSet<String>,
 }
 
 fn default_currency_symbol() -> String {
@@ -272,6 +280,35 @@ struct LegacyUploadConfig {
 }
 
 impl UploadState {
+    /// Select a message for a normal upload. Copilot records when the request
+    /// started, but its final usage can arrive after newer messages have uploaded.
+    /// The shared clock can't tell us whether we've sent either half of that turn.
+    pub fn needs_upload(&self, message: &ConversationMessage) -> bool {
+        let date = message.date.timestamp_millis();
+        if message.application == Application::Copilot {
+            date >= self.copilot_since.unwrap_or(self.last_date_uploaded)
+                && !self.copilot_uploaded.contains(&message.global_hash)
+        } else {
+            date >= self.last_date_uploaded
+        }
+    }
+
+    /// Record a successful chunk sorted by date. Record each message separately:
+    /// a chunk can end between a request and its answer, and the next can fail.
+    pub fn record_chunk(&mut self, chunk: &[&ConversationMessage]) {
+        let Some(last) = chunk.last() else { return };
+        self.copilot_since.get_or_insert(self.last_date_uploaded);
+        for message in chunk {
+            if message.application == Application::Copilot {
+                self.copilot_uploaded.insert(message.global_hash.clone());
+            }
+        }
+        // Other tools use an inclusive cutoff, so resume one millisecond later.
+        self.last_date_uploaded = self
+            .last_date_uploaded
+            .max(last.date.timestamp_millis() + 1);
+    }
+
     /// Returns the path to the state file, using a test override when running under `cfg(test)`.
     pub fn state_path() -> Result<PathBuf> {
         #[cfg(test)]

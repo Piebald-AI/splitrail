@@ -262,8 +262,8 @@ fn test_hash_text() {
     );
 }
 
-#[tokio::test]
-async fn test_get_messages_later_than() {
+#[test]
+fn upload_cutoff_includes_the_first_unsent_millisecond() {
     let date_base = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
     let date_before = Utc.with_ymd_and_hms(2024, 12, 31, 23, 59, 59).unwrap();
     let date_after = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 1).unwrap();
@@ -291,12 +291,14 @@ async fn test_get_messages_later_than() {
         ..msg_before.clone()
     };
 
-    let messages = vec![msg_before, msg_after];
-    let threshold = date_base.timestamp_millis();
-
-    let result = get_messages_later_than(threshold, messages).await.unwrap();
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].conversation_hash, "c2");
+    let mut state = crate::config::UploadState::default();
+    state.last_date_uploaded = date_base.timestamp_millis();
+    assert!(!state.needs_upload(&msg_before));
+    assert!(state.needs_upload(&msg_after));
+    assert!(state.needs_upload(&ConversationMessage {
+        date: date_base,
+        ..msg_after
+    }));
 }
 
 #[test]

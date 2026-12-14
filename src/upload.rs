@@ -207,12 +207,8 @@ where
             }
         }
 
-        // If all retries failed, save whatever progress we made and bail
+        // Earlier chunks have already been saved. A failed chunk must stay eligible.
         if let Some(err) = last_err {
-            // Save progress for any chunks that already succeeded
-            if messages_processed > 0 {
-                save_chunk_progress(&sorted_messages, messages_processed, upload_debug);
-            }
             return Err(err);
         }
 
@@ -221,35 +217,11 @@ where
         // Save incremental progress after each successful chunk so that a
         // later failure (or a manual re-run) only re-uploads the remaining
         // messages instead of re-sending everything from scratch.
-        save_chunk_progress(&sorted_messages, messages_processed, upload_debug);
-    }
-
-    // No additional save needed here — save_chunk_progress already persisted
-    // the checkpoint after each chunk (including the last one), anchored to
-    // the last uploaded message timestamp + 1ms.  Using Utc::now() would risk
-    // skipping messages created during the upload window.
-
-    Ok(())
-}
-
-/// Save incremental upload progress by recording the latest message timestamp
-/// from the successfully uploaded portion.  On the next upload run, only
-/// messages newer than this timestamp will be re-sent.
-fn save_chunk_progress(
-    sorted_messages: &[&ConversationMessage],
-    messages_processed: usize,
-    upload_debug: bool,
-) {
-    if messages_processed == 0 {
-        return;
-    }
-    // sorted_messages is sorted by date, so the last processed message has the
-    // latest timestamp.  We add 1ms so that `get_messages_later_than` (which
-    // uses >=) doesn't re-include this exact message.
-    if let Some(last_msg) = sorted_messages.get(messages_processed - 1) {
-        let checkpoint = last_msg.date.timestamp_millis() + 1;
+        // Use the records the server accepted. Using the current time could skip
+        // messages created while the upload was in flight.
         let mut state = UploadState::load().unwrap_or_default();
-        state.last_date_uploaded = state.last_date_uploaded.max(checkpoint);
+        state.record_chunk(chunk);
+        let checkpoint = state.last_date_uploaded;
         if let Err(e) = state.save() {
             if upload_debug {
                 upload_debug_log(format!(
@@ -262,6 +234,7 @@ fn save_chunk_progress(
             ));
         }
     }
+    Ok(())
 }
 
 /// Context for a single chunk upload — groups the progress/display parameters
@@ -495,7 +468,7 @@ pub async fn perform_background_upload_messages<F>(
 }
 
 /// Upload stats from all analyzers (used for initial startup upload).
-/// Filters messages by last upload timestamp before uploading.
+/// Apply the same progress rules as live uploads, except for the one-time Claude backfill.
 pub async fn perform_background_upload(
     stats: MultiAnalyzerStats,
     upload_status: Option<Arc<Mutex<UploadStatus>>>,
@@ -531,12 +504,10 @@ pub async fn perform_background_upload(
                 all_messages.extend(analyzer_stats.messages);
             } else {
                 all_messages.extend(
-                    utils::get_messages_later_than(
-                        upload_state.last_date_uploaded,
-                        analyzer_stats.messages,
-                    )
-                    .await
-                    .ok()?,
+                    analyzer_stats
+                        .messages
+                        .into_iter()
+                        .filter(|m| upload_state.needs_upload(m)),
                 );
             }
         }
