@@ -2369,53 +2369,57 @@ fn populate_defaults(
         },
         false
     );
-    // Sonnet 5.5 shares Sonnet 5's input, output and write rates, but its
-    // cache reads cost $0.10: the pricing page lists a 0.05x cache-hit
-    // multiplier for it (and Opus 5.5) instead of the usual 0.1x, so don't
-    // derive the read rate from input or copy Sonnet 5's $0.20.
+    // Sonnet 5.5 and 5.6 share Sonnet 5's input, output and write rates, but
+    // their cache reads cost $0.10: the pricing page lists a 0.05x cache-hit
+    // multiplier for them (and Opus 5.5 and 5.6) instead of the usual 0.1x, so
+    // don't derive the read rate from input or copy Sonnet 5's $0.20.
     //
-    // It's a separate model rather than an alias of Sonnet 5 because the two
-    // are distinct vendor models whose prices already differ, and usage
-    // reports should keep them apart.
+    // Each version is a separate model rather than an alias of an earlier one,
+    // even at equal prices, so usage reports keep them apart and an override
+    // for one won't affect the others.
     //
     // No fast-mode (`ServiceTier::Priority`) card is added: the pricing page
     // offers fast mode only on Fable 5.2, Mythos 5.2, Opus 5.5 and Opus 5, so
     // Priority falls back to these standard rates.
-    add_model!(
-        "claude-sonnet-5-5",
-        PricingStructure::Flat {
-            input_per_1m: 2.0,
-            output_per_1m: 10.0
-        },
-        // Splitrail receives one undifferentiated cache-creation count, so use
-        // Anthropic's default 5-minute write rate here. The one-hour write
-        // ($4/MTok) cannot be selected without TTL information the token
-        // source has already discarded by the time pricing runs.
-        CachingSupport::Anthropic {
-            cache_write_per_1m: 2.5,
-            cache_read_per_1m: 0.1
-        },
-        false
-    );
+    for model in ["claude-sonnet-5-5", "claude-sonnet-5-6"] {
+        add_model!(
+            model,
+            PricingStructure::Flat {
+                input_per_1m: 2.0,
+                output_per_1m: 10.0
+            },
+            // Splitrail receives one undifferentiated cache-creation count, so
+            // use Anthropic's default 5-minute write rate here. The one-hour
+            // write ($4/MTok) cannot be selected without TTL information the
+            // token source has already discarded by the time pricing runs.
+            CachingSupport::Anthropic {
+                cache_write_per_1m: 2.5,
+                cache_read_per_1m: 0.1
+            },
+            false
+        );
+    }
     // The cache-read rate is 1/20th of input rather than Anthropic's usual
     // 1/10th (the pricing page's 0.05x multiplier); don't "correct" it to 0.4
     // by pattern-matching the other Claude entries in this file.
-    add_model!(
-        "claude-opus-5-5",
-        PricingStructure::Flat {
-            input_per_1m: 4.0,
-            output_per_1m: 20.0
-        },
-        // Splitrail receives one undifferentiated cache-creation count, so use
-        // Anthropic's default 5-minute write rate here. The one-hour write
-        // ($8/MTok) cannot be selected without TTL information the token
-        // source has already discarded by the time pricing runs.
-        CachingSupport::Anthropic {
-            cache_write_per_1m: 5.0,
-            cache_read_per_1m: 0.2
-        },
-        false
-    );
+    for model in ["claude-opus-5-5", "claude-opus-5-6"] {
+        add_model!(
+            model,
+            PricingStructure::Flat {
+                input_per_1m: 4.0,
+                output_per_1m: 20.0
+            },
+            // Splitrail receives one undifferentiated cache-creation count, so
+            // use Anthropic's default 5-minute write rate here. The one-hour
+            // write ($8/MTok) cannot be selected without TTL information the
+            // token source has already discarded by the time pricing runs.
+            CachingSupport::Anthropic {
+                cache_write_per_1m: 5.0,
+                cache_read_per_1m: 0.2
+            },
+            false
+        );
+    }
     // Source: the model catalog shipped inside Claude Code 2.1.280, which
     // carries a separate rate card per model for Anthropic's `speed: "fast"`
     // request option. The pricing page confirms the Opus 5.5 ($8/$40) and
@@ -2432,6 +2436,11 @@ fn populate_defaults(
     // fast mode; Fable 5.2 has its own 2x card next to its standard entry, and
     // every other model falls back to standard pricing, which is the correct
     // behavior rather than a gap to fill in.
+    //
+    // That includes Opus 5.6, even though its standard rates match Opus 5.5's.
+    // Its fast mode exists only on Google-managed Google Cloud, where Google
+    // sets the price, and Anthropic publishes no fast rate for it. Don't copy
+    // the 5.5 card over.
     add_service_tier_pricing!(
         "claude-opus-5-5",
         ServiceTier::Priority,
@@ -4258,6 +4267,18 @@ fn populate_defaults(
     add_alias!("au.anthropic.claude-sonnet-5-5", "claude-sonnet-5-5");
     add_alias!("us-gov.anthropic.claude-sonnet-5-5", "claude-sonnet-5-5");
     add_alias!("global.anthropic.claude-sonnet-5-5", "claude-sonnet-5-5");
+    // Sonnet 5.6 and Opus 5.6 (below) keep the 5.5 naming scheme.
+    add_alias!("claude-sonnet-5-6", "claude-sonnet-5-6");
+    add_alias!("claude-sonnet-5.6", "claude-sonnet-5-6");
+    add_alias!("claude-5.6-sonnet", "claude-sonnet-5-6");
+    add_alias!("anthropic.claude-sonnet-5-6", "claude-sonnet-5-6");
+    add_alias!("us.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6");
+    add_alias!("eu.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6");
+    add_alias!("apac.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6");
+    add_alias!("jp.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6");
+    add_alias!("au.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6");
+    add_alias!("us-gov.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6");
+    add_alias!("global.anthropic.claude-sonnet-5-6", "claude-sonnet-5-6");
     // Opus 5.5 ships without a date suffix on any provider, matching the
     // recent Opus 5 / Sonnet 5 / Opus 4.8 convention rather than the dated
     // `claude-haiku-4-5-20251001` style, so no `-2026...` alias is listed
@@ -4277,6 +4298,17 @@ fn populate_defaults(
     add_alias!("au.anthropic.claude-opus-5-5", "claude-opus-5-5");
     add_alias!("us-gov.anthropic.claude-opus-5-5", "claude-opus-5-5");
     add_alias!("global.anthropic.claude-opus-5-5", "claude-opus-5-5");
+    add_alias!("claude-opus-5-6", "claude-opus-5-6");
+    add_alias!("claude-opus-5.6", "claude-opus-5-6");
+    add_alias!("claude-5.6-opus", "claude-opus-5-6");
+    add_alias!("anthropic.claude-opus-5-6", "claude-opus-5-6");
+    add_alias!("us.anthropic.claude-opus-5-6", "claude-opus-5-6");
+    add_alias!("eu.anthropic.claude-opus-5-6", "claude-opus-5-6");
+    add_alias!("apac.anthropic.claude-opus-5-6", "claude-opus-5-6");
+    add_alias!("jp.anthropic.claude-opus-5-6", "claude-opus-5-6");
+    add_alias!("au.anthropic.claude-opus-5-6", "claude-opus-5-6");
+    add_alias!("us-gov.anthropic.claude-opus-5-6", "claude-opus-5-6");
+    add_alias!("global.anthropic.claude-opus-5-6", "claude-opus-5-6");
     add_alias!("claude-opus-5", "claude-opus-5");
     add_alias!("claude-opus-5.0", "claude-opus-5");
     add_alias!("claude-5-opus", "claude-opus-5");
@@ -5579,31 +5611,30 @@ mod tests {
         }
         approx_eq(calculate_input_cost("claude-opus-5-5", 1_000_000), 4.0);
 
-        // Opus 4.5 has no fast rate card, so Priority resolves to standard.
-        approx_eq(
-            calculate_input_cost_for_service_tier(
-                "claude-opus-4-5",
-                ServiceTier::Priority,
-                1_000_000,
-            ),
-            5.0,
-        );
-        approx_eq(
-            calculate_output_cost_for_service_tier(
-                "claude-opus-4-5",
-                ServiceTier::Priority,
-                1_000_000,
-            ),
-            25.0,
-        );
+        // Neither model has a fast rate card, so Priority resolves to standard.
+        // Opus 5.6 is the easy one to get wrong: it shares every standard rate
+        // with Opus 5.5, which does have a card.
+        for (model, input, output) in [
+            ("claude-opus-4-5", 5.0, 25.0),
+            ("claude-opus-5-6", 4.0, 20.0),
+        ] {
+            approx_eq(
+                calculate_input_cost_for_service_tier(model, ServiceTier::Priority, 1_000_000),
+                input,
+            );
+            approx_eq(
+                calculate_output_cost_for_service_tier(model, ServiceTier::Priority, 1_000_000),
+                output,
+            );
+        }
     }
 
-    /// Opus 5.5 is the first Claude entry whose cache-read rate is 1/20th of
-    /// input instead of 1/10th, so the cache assertion is the load-bearing one:
-    /// a regression that re-derives cache read from input would land on $0.40
-    /// and produce $5.40 here instead of $5.20.
+    /// Opus 5.5 and 5.6 read cache at 1/20th of input instead of the usual
+    /// 1/10th, so the cache assertion is the load-bearing one: a regression
+    /// that re-derives cache read from input would land on $0.40 and produce
+    /// $5.40 here instead of $5.20.
     #[test]
-    fn claude_opus_5_5_aliases_map_to_pricing() {
+    fn claude_opus_5_5_and_5_6_aliases_map_to_pricing() {
         for model in [
             "claude-opus-5-5",
             "claude-opus-5.5",
@@ -5611,6 +5642,13 @@ mod tests {
             "anthropic.claude-opus-5-5",
             "us.anthropic.claude-opus-5-5",
             "global.anthropic.claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-opus-5.6",
+            "claude-5.6-opus",
+            "anthropic.claude-opus-5-6",
+            "us.anthropic.claude-opus-5-6",
+            "global.anthropic.claude-opus-5-6",
+            "anthropic/claude-opus-5.6",
         ] {
             let model_info = get_model_info(model).expect("model should exist");
             assert!(!model_info.is_estimated, "{model} should not be estimated");
@@ -5624,23 +5662,27 @@ mod tests {
     /// Opus 5.5 and Opus 5 differ only by a trailing `-5`, and lookup is exact
     /// match, so a malformed alias entry would silently collapse one into the
     /// other and misprice every Opus row by 25%. Pin them as distinct objects.
+    /// Opus 5.6 costs the same as 5.5, so only the object check can catch a
+    /// 5.6 alias that points at 5.5.
     #[test]
-    fn claude_opus_5_5_is_distinct_from_claude_opus_5() {
+    fn claude_opus_5_5_is_distinct_from_claude_opus_5_and_5_6() {
         let opus_5 = get_model_info("claude-opus-5").expect("Opus 5 should exist");
         let opus_5_5 = get_model_info("claude-opus-5-5").expect("Opus 5.5 should exist");
+        let opus_5_6 = get_model_info("claude-opus-5-6").expect("Opus 5.6 should exist");
 
         assert!(!std::sync::Arc::ptr_eq(&opus_5, &opus_5_5));
+        assert!(!std::sync::Arc::ptr_eq(&opus_5_5, &opus_5_6));
         approx_eq(calculate_input_cost("claude-opus-5", 1_000_000), 5.0);
         approx_eq(calculate_input_cost("claude-opus-5-5", 1_000_000), 4.0);
     }
 
-    /// Sonnet 5.5 bills cache reads at $0.10, half of Sonnet 5's $0.20, so the
-    /// cache check is $2.50 for 1M writes plus $0.10 for 1M reads. The Bedrock
+    /// Sonnet 5.5 and 5.6 bill cache reads at $0.10, half of Sonnet 5's $0.20, so
+    /// the cache check is $2.50 for 1M writes plus $0.10 for 1M reads. The Bedrock
     /// regional and mantle forms are covered because lookup matches whole
     /// names only, so each one is a separate alias row that could silently
     /// fall through to "unknown model".
     #[test]
-    fn claude_sonnet_5_5_aliases_map_to_pricing() {
+    fn claude_sonnet_5_5_and_5_6_aliases_map_to_pricing() {
         for model in [
             "claude-sonnet-5-5",
             "claude-sonnet-5.5",
@@ -5650,6 +5692,14 @@ mod tests {
             "us-gov.anthropic.claude-sonnet-5-5",
             "global.anthropic.claude-sonnet-5-5",
             "anthropic/claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5.6",
+            "claude-5.6-sonnet",
+            "anthropic.claude-sonnet-5-6",
+            "us.anthropic.claude-sonnet-5-6",
+            "us-gov.anthropic.claude-sonnet-5-6",
+            "global.anthropic.claude-sonnet-5-6",
+            "anthropic/claude-sonnet-5.6",
         ] {
             let model_info = get_model_info(model).expect("model should exist");
             assert!(!model_info.is_estimated, "{model} should not be estimated");
@@ -5662,13 +5712,16 @@ mod tests {
 
     /// Sonnet 5.5 and Sonnet 5 differ only in their cache-read rate, so a
     /// mis-keyed alias would barely show in price checks. Pin them as distinct
-    /// registry objects, and pin that Sonnet 5.5 has no fast-mode card of its
-    /// own: Priority must resolve to standard rates.
+    /// registry objects, along with Sonnet 5.6, which costs the same as 5.5.
+    /// Also pin that Sonnet 5.5 has no fast-mode card of its own: Priority must
+    /// resolve to standard rates.
     #[test]
     fn claude_sonnet_5_5_is_distinct_and_has_no_fast_card() {
         let sonnet_5 = get_model_info("claude-sonnet-5").expect("Sonnet 5 should exist");
         let sonnet_5_5 = get_model_info("claude-sonnet-5-5").expect("Sonnet 5.5 should exist");
+        let sonnet_5_6 = get_model_info("claude-sonnet-5-6").expect("Sonnet 5.6 should exist");
         assert!(!std::sync::Arc::ptr_eq(&sonnet_5, &sonnet_5_5));
+        assert!(!std::sync::Arc::ptr_eq(&sonnet_5_5, &sonnet_5_6));
 
         approx_eq(
             calculate_input_cost_for_service_tier(
