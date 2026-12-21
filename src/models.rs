@@ -2379,8 +2379,8 @@ fn populate_defaults(
     // for one won't affect the others.
     //
     // No fast-mode (`ServiceTier::Priority`) card is added: the pricing page
-    // offers fast mode only on Fable 5.2, Mythos 5.2, Opus 5.5 and Opus 5, so
-    // Priority falls back to these standard rates.
+    // offers fast mode on Fable 5.2, Mythos 5.2 and some Opus models but on no
+    // Sonnet, so Priority falls back to these standard rates.
     for model in ["claude-sonnet-5-5", "claude-sonnet-5-6"] {
         add_model!(
             model,
@@ -2424,35 +2424,38 @@ fn populate_defaults(
     // carries a separate rate card per model for Anthropic's `speed: "fast"`
     // request option. The pricing page confirms the Opus 5.5 ($8/$40) and
     // Opus 5 ($10/$50) cards; it doesn't list fast mode for Opus 4.6-4.8.
+    // Opus 5.6 ($8/$40) comes from the pricing page alone.
     // Splitrail models that option as `ServiceTier::Priority` because that is
     // what the Piebald analyzer resolves a `"fast"` service-tier label to.
     //
-    // The multiplier over standard is NOT uniform across the family: Opus 5.5
-    // and Opus 5/4.8 are exactly 2x, while Opus 4.6/4.7 are exactly 6x. Every
+    // The multiplier over standard is NOT uniform across the family: Opus 5.6,
+    // 5.5 and 5/4.8 are exactly 2x, while Opus 4.6/4.7 are exactly 6x. Every
     // component of each card scales by that model's single factor, so these are
     // deliberate vendor rate cards rather than transcription noise. Do not
     // "normalize" 4.6/4.7 down to 2x on the assumption the family shares one
-    // ratio. These five models are the complete Opus set Claude Code prices for
-    // fast mode; Fable 5.2 has its own 2x card next to its standard entry, and
-    // every other model falls back to standard pricing, which is the correct
-    // behavior rather than a gap to fill in.
+    // ratio. These six models are the only Opus models with fast-mode prices;
+    // Fable 5.2 has its own 2x card next to its standard entry, and every other
+    // model falls back to standard pricing, which is the correct behavior
+    // rather than a gap to fill in.
     //
-    // That includes Opus 5.6, even though its standard rates match Opus 5.5's.
-    // Its fast mode exists only on Google-managed Google Cloud, where Google
-    // sets the price, and Anthropic publishes no fast rate for it. Don't copy
-    // the 5.5 card over.
-    add_service_tier_pricing!(
-        "claude-opus-5-5",
-        ServiceTier::Priority,
-        PricingStructure::Flat {
-            input_per_1m: 8.0,
-            output_per_1m: 40.0
-        },
-        CachingSupport::Anthropic {
-            cache_write_per_1m: 10.0,
-            cache_read_per_1m: 0.4
-        }
-    );
+    // Opus 5.6 fast mode runs only on Google Cloud. Anthropic's price applies
+    // where Anthropic manages the service; Google sets its own price where it
+    // does. Usage records don't say which one served a request, so 5.6 always
+    // gets Anthropic's published rate.
+    for model in ["claude-opus-5-5", "claude-opus-5-6"] {
+        add_service_tier_pricing!(
+            model,
+            ServiceTier::Priority,
+            PricingStructure::Flat {
+                input_per_1m: 8.0,
+                output_per_1m: 40.0
+            },
+            CachingSupport::Anthropic {
+                cache_write_per_1m: 10.0,
+                cache_read_per_1m: 0.4
+            }
+        );
+    }
     add_model!(
         "claude-opus-5",
         PricingStructure::Flat {
@@ -5560,13 +5563,14 @@ mod tests {
 
     /// Anthropic's `speed: "fast"` rate cards for the Opus family. The table is
     /// written out per model rather than derived from a multiplier precisely
-    /// because the multiplier is not shared: 5.5 and 5/4.8 are 2x standard,
+    /// because the multiplier is not shared: 5.6, 5.5 and 5/4.8 are 2x standard,
     /// 4.6/4.7 are 6x. A refactor that "simplifies" this into one factor would
     /// silently misprice fast usage on some of these models by 3x.
     #[test]
     fn claude_opus_fast_mode_priority_rates_match_published_cards() {
         // model, input, output, cache write, cache read
         let cards = [
+            ("claude-opus-5-6", 8.0, 40.0, 10.0, 0.4),
             ("claude-opus-5-5", 8.0, 40.0, 10.0, 0.4),
             ("claude-opus-5", 10.0, 50.0, 12.5, 1.0),
             ("claude-opus-4-8", 10.0, 50.0, 12.5, 1.0),
@@ -5611,22 +5615,23 @@ mod tests {
         }
         approx_eq(calculate_input_cost("claude-opus-5-5", 1_000_000), 4.0);
 
-        // Neither model has a fast rate card, so Priority resolves to standard.
-        // Opus 5.6 is the easy one to get wrong: it shares every standard rate
-        // with Opus 5.5, which does have a card.
-        for (model, input, output) in [
-            ("claude-opus-4-5", 5.0, 25.0),
-            ("claude-opus-5-6", 4.0, 20.0),
-        ] {
-            approx_eq(
-                calculate_input_cost_for_service_tier(model, ServiceTier::Priority, 1_000_000),
-                input,
-            );
-            approx_eq(
-                calculate_output_cost_for_service_tier(model, ServiceTier::Priority, 1_000_000),
-                output,
-            );
-        }
+        // Opus 4.5 has no fast rate card, so Priority resolves to standard.
+        approx_eq(
+            calculate_input_cost_for_service_tier(
+                "claude-opus-4-5",
+                ServiceTier::Priority,
+                1_000_000,
+            ),
+            5.0,
+        );
+        approx_eq(
+            calculate_output_cost_for_service_tier(
+                "claude-opus-4-5",
+                ServiceTier::Priority,
+                1_000_000,
+            ),
+            25.0,
+        );
     }
 
     /// Opus 5.5 and 5.6 read cache at 1/20th of input instead of the usual
