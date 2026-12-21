@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.13.3] - 2026-12-21
+- Add Claude Opus 5.6 and Sonnet 5.6 pricing (#321) - @mike1858
+
 ## [3.13.2] - 2026-12-14
 - Read VS Code Copilot chat sessions stored as .jsonl logs (#319) - @yashgupta-11
 - Remove the leftover "unknown" date handling (#318) - @yashgupta-11
