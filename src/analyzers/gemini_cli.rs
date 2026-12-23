@@ -238,9 +238,11 @@ fn extract_tool_stats(tool_calls: &[simd_json::OwnedValue]) -> Stats {
         }
     }
 
-    // Use existing utility functions for line estimation
-    stats.lines_added = (stats.lines_edited / 2).max(1); // Simple estimate
-    stats.lines_deleted = (stats.lines_edited / 3).max(1); // Simple estimate
+    // Estimate add/delete splits for edits, only when something was edited.
+    if stats.lines_edited > 0 {
+        stats.lines_added += (stats.lines_edited / 2).max(1);
+        stats.lines_deleted += (stats.lines_edited / 3).max(1);
+    }
 
     stats
 }

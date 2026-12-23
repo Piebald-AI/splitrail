@@ -738,3 +738,11 @@ fn idless_calls_in_one_message_have_distinct_stable_span_ids() {
     assert_ne!(ids[0], ids[1]);
     assert_eq!(ids, load_ids());
 }
+
+#[test]
+fn test_gemini_cli_reply_without_edits_has_no_line_changes() {
+    let message = parse_one_response("gemini-4-argon", r#"{"input": 1, "output": 1}"#);
+
+    assert_eq!(message.stats.lines_added, 0);
+    assert_eq!(message.stats.lines_deleted, 0);
+}
