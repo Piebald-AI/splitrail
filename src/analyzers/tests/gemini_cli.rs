@@ -746,3 +746,39 @@ fn test_gemini_cli_reply_without_edits_has_no_line_changes() {
     assert_eq!(message.stats.lines_added, 0);
     assert_eq!(message.stats.lines_deleted, 0);
 }
+
+#[test]
+fn test_gemini_cli_counts_read_file_and_write_file() {
+    let dir = tempdir().unwrap();
+    let project_dir = dir.path().join("tmp").join("project-tools").join("chats");
+    let body = r#"{
+        "sessionId": "sess-tools",
+        "projectHash": "proj-tools",
+        "startTime": "2026-10-28T16:59:00Z",
+        "lastUpdated": "2026-10-28T17:00:00Z",
+        "messages": [
+            {"type": "gemini", "id": "g1", "timestamp": "2026-10-28T17:00:00Z", "content": "Done.",
+              "model": "gemini-4-argon", "tokens": {"input": 1, "output": 1},
+              "toolCalls": [
+                {"id": "1", "name": "read_file", "args": {"file_path": "src/a.rs"}},
+                {"id": "2", "name": "write_file", "args": {"file_path": "src/b.rs", "content": "fn b() {}\n"}},
+                {"id": "3", "name": "replace", "args": {"file_path": "src/a.rs", "old_string": "a", "new_string": "b"}}
+              ]}
+        ]
+    }"#;
+    let session_path = write_session(&project_dir, body);
+
+    let messages = GeminiCliAnalyzer::new()
+        .parse_sources_parallel(&[crate::analyzer::DataSource { path: session_path }]);
+    let stats = &messages[0].stats;
+
+    assert_eq!(stats.files_read, 1);
+    assert_eq!(stats.lines_read, 100);
+    assert_eq!(stats.bytes_read, 8000);
+    assert_eq!(stats.files_added, 1);
+    assert_eq!(stats.bytes_added, 800);
+    assert_eq!(stats.files_edited, 1);
+    // 10 for the write, plus the edit's 5 added and 3 deleted.
+    assert_eq!(stats.lines_added, 15);
+    assert_eq!(stats.lines_deleted, 3);
+}
