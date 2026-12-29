@@ -1,9 +1,6 @@
 use crate::analyzer::{Analyzer, DataSource};
 use crate::contribution_cache::ContributionStrategy;
-use crate::models::{
-    ServiceTier, calculate_cache_cost_for_service_tier_at,
-    calculate_input_cost_for_service_tier_at, calculate_output_cost_for_service_tier_at,
-};
+use crate::models::{ServiceTier, calculate_total_cost_for_service_tier_at};
 use crate::types::{Application, ConversationMessage, FileCategory, MessageRole, Stats};
 use crate::utils::hash_text;
 use anyhow::Result;
@@ -238,38 +235,27 @@ fn extract_and_hash_project_id_qwen_code(file_path: &Path) -> String {
     hash_text(&file_path.to_string_lossy())
 }
 
-// Cost calculation using the centralized model system.
+/// Cost of one response at the model's registry rates.
+///
+/// `prompt` includes the cached portion, so only the rest is billed at the
+/// input rate. Reasoning (`thoughts`) tokens are billed at the output rate.
+///
+/// Alibaba lists tiered prices by "input tokens per request", so the whole
+/// prompt picks one bracket for every category.
 fn calculate_qwen_cost(
     usage: &QwenCodeUsageMetadata,
     model_name: &str,
     effective_at: DateTime<Utc>,
 ) -> f64 {
-    // `prompt` includes the cached portion; bill non-cached input at the input
-    // rate and cached input at the cache-read rate. Reasoning (`thoughts`)
-    // tokens are billed at the *output* rate, matching Qwen's pricing.
-    let non_cached_input = usage.prompt.saturating_sub(usage.cached);
-
-    let input_cost = calculate_input_cost_for_service_tier_at(
+    calculate_total_cost_for_service_tier_at(
         model_name,
         ServiceTier::Standard,
-        non_cached_input,
-        Some(effective_at),
-    );
-    let output_cost = calculate_output_cost_for_service_tier_at(
-        model_name,
-        ServiceTier::Standard,
-        usage.candidates + usage.thoughts,
-        Some(effective_at),
-    );
-    let cache_cost = calculate_cache_cost_for_service_tier_at(
-        model_name,
-        ServiceTier::Standard,
-        0,
+        usage.prompt.saturating_sub(usage.cached),
+        usage.candidates.saturating_add(usage.thoughts),
+        0, // Qwen Code records no cache writes.
         usage.cached,
         Some(effective_at),
-    ); // No cache-creation concept here.
-
-    input_cost + output_cost + cache_cost
+    )
 }
 
 fn is_qwen_code_chat_path(path: &Path) -> bool {
