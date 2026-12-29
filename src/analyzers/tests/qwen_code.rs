@@ -142,20 +142,20 @@ fn assert_cost(actual: f64, expected: f64) {
 /// uncached and the output is short. Every category uses the upper bracket:
 ///
 /// ```text
-/// qwen3.7-plus: 20_000 x $0.96 + 280_000 x $0.064 + 3_000 x $3.84 = $0.04864
-/// qwen3.6-plus: 20_000 x $2.00 + 280_000 x $0.05  + 3_000 x $6.00 = $0.072
+/// qwen3.7-plus: 20_000 x $0.96 + 280_000 x $0.192 + 3_000 x $3.84 = $0.08448
+/// qwen3.6-plus: 20_000 x $2.00 + 280_000 x $0.20  + 3_000 x $6.00 = $0.114
 /// ```
 ///
-/// Brackets chosen per category would give $0.02816 and $0.033.
+/// Brackets chosen per category would give $0.064 and $0.075.
 #[test]
 fn test_qwen_code_long_cached_prompt_bills_every_category_in_one_bracket() {
     assert_cost(
         cost_of_response("qwen3.7-plus", 300_000, 280_000, 1_000, 2_000),
-        0.04864,
+        0.08448,
     );
     assert_cost(
         cost_of_response("qwen3.6-plus", 300_000, 280_000, 1_000, 2_000),
-        0.072,
+        0.114,
     );
 }
 
@@ -164,7 +164,7 @@ fn test_qwen_code_long_cached_prompt_bills_every_category_in_one_bracket() {
 ///
 /// ```text
 /// 256_000 prompt: 6_000 x $0.32 + 250_000 x $0.064 + 1_000 x $1.28 = $0.0192
-/// 256_001 prompt: 6_001 x $0.96 + 250_000 x $0.064 + 1_000 x $3.84 = $0.02560096
+/// 256_001 prompt: 6_001 x $0.96 + 250_000 x $0.192 + 1_000 x $3.84 = $0.05760096
 /// ```
 #[test]
 fn test_qwen_code_bracket_threshold_counts_cached_tokens_once() {
@@ -174,7 +174,7 @@ fn test_qwen_code_bracket_threshold_counts_cached_tokens_once() {
     );
     assert_cost(
         cost_of_response("qwen3.7-plus", 256_001, 250_000, 1_000, 0),
-        0.025_600_96,
+        0.057_600_96,
     );
 }
 
@@ -182,13 +182,13 @@ fn test_qwen_code_bracket_threshold_counts_cached_tokens_once() {
 /// falls in the middle one:
 ///
 /// ```text
-/// 10_000 x $0.10 + 110_000 x $0.006 + 1_500 x $0.40 = $0.00226
+/// 10_000 x $0.10 + 110_000 x $0.02 + 1_500 x $0.40 = $0.0038
 /// ```
 #[test]
 fn test_qwen_code_middle_bracket() {
     assert_cost(
         cost_of_response("qwen3.7-flash", 120_000, 110_000, 1_500, 0),
-        0.00226,
+        0.0038,
     );
 }
 

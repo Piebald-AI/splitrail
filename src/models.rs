@@ -3969,10 +3969,24 @@ fn populate_defaults(
             ],
             bracket_pricing: true,
         }),
-        CachingSupport::Anthropic {
-            cache_write_per_1m: 0.625,
-            cache_read_per_1m: 0.05
-        },
+        // Alibaba prices the cache as a share of the input rate (writes 125%,
+        // explicit-cache hits 10%), so the cache rates rise with the bracket.
+        // Source: https://www.alibabacloud.com/help/en/model-studio/context-cache
+        CachingSupport::TieredWithWrites(TieredCachingWithWrites {
+            tiers: vec![
+                CachingTierWithWrites {
+                    max_tokens: Some(256_000),
+                    cache_write_per_1m: 0.625,
+                    cache_read_per_1m: 0.05
+                },
+                CachingTierWithWrites {
+                    max_tokens: None,
+                    cache_write_per_1m: 2.50,
+                    cache_read_per_1m: 0.20
+                },
+            ],
+            bracket_pricing: true,
+        }),
         false
     );
     // Source: unavailable (absent from the Model Studio pricing table)
@@ -4002,10 +4016,22 @@ fn populate_defaults(
             ],
             bracket_pricing: true,
         }),
-        CachingSupport::Anthropic {
-            cache_write_per_1m: 0.40,
-            cache_read_per_1m: 0.064
-        },
+        // Source: https://openrouter.ai/qwen/qwen3.7-plus
+        CachingSupport::TieredWithWrites(TieredCachingWithWrites {
+            tiers: vec![
+                CachingTierWithWrites {
+                    max_tokens: Some(256_000),
+                    cache_write_per_1m: 0.40,
+                    cache_read_per_1m: 0.064
+                },
+                CachingTierWithWrites {
+                    max_tokens: None,
+                    cache_write_per_1m: 1.20,
+                    cache_read_per_1m: 0.192
+                },
+            ],
+            bracket_pricing: true,
+        }),
         true
     );
     // Source: unavailable (absent from the Model Studio pricing table)
@@ -4031,10 +4057,27 @@ fn populate_defaults(
             ],
             bracket_pricing: true,
         }),
-        CachingSupport::Anthropic {
-            cache_write_per_1m: 0.038,
-            cache_read_per_1m: 0.006
-        },
+        // Source: https://openrouter.ai/qwen/qwen3.7-flash
+        CachingSupport::TieredWithWrites(TieredCachingWithWrites {
+            tiers: vec![
+                CachingTierWithWrites {
+                    max_tokens: Some(32_000),
+                    cache_write_per_1m: 0.038,
+                    cache_read_per_1m: 0.006
+                },
+                CachingTierWithWrites {
+                    max_tokens: Some(256_000),
+                    cache_write_per_1m: 0.125,
+                    cache_read_per_1m: 0.02
+                },
+                CachingTierWithWrites {
+                    max_tokens: None,
+                    cache_write_per_1m: 0.25,
+                    cache_read_per_1m: 0.04
+                },
+            ],
+            bracket_pricing: true,
+        }),
         true
     );
 
@@ -7218,8 +7261,9 @@ mod tests {
         approx_eq(calculate_output_cost("qwen3.6-plus", 1_000_000), 6.0);
         approx_eq(
             calculate_cache_cost("qwen3.6-plus", 1_000_000, 1_000_000),
-            0.675,
+            2.70,
         );
+        approx_eq(calculate_cache_cost("qwen3.6-plus", 0, 256_000), 0.0128);
 
         approx_eq(calculate_input_cost("mimo-v2-omni", 1_000_000), 0.40);
         approx_eq(calculate_output_cost("mimo-v2-omni", 1_000_000), 2.0);
@@ -7534,10 +7578,11 @@ mod tests {
         approx_eq(calculate_input_cost("qwen3.7-plus", 1_000_000), 0.96);
         approx_eq(calculate_output_cost("qwen3.7-plus", 1_000_000), 3.84);
 
-        // Cache write + read
+        // Cache read in the base tier, then write + read in the top tier
+        approx_eq(calculate_cache_cost("qwen3.7-plus", 0, 256_000), 0.016384);
         approx_eq(
             calculate_cache_cost("qwen3.7-plus", 1_000_000, 1_000_000),
-            0.464,
+            1.392,
         );
 
         // Provider-prefixed alias resolves
@@ -7562,10 +7607,12 @@ mod tests {
         approx_eq(calculate_input_cost("qwen3.7-flash", 1_000_000), 0.20);
         approx_eq(calculate_output_cost("qwen3.7-flash", 1_000_000), 0.80);
 
-        // Cache write + read
+        // Cache reads in the first two tiers, then write + read in the top tier
+        approx_eq(calculate_cache_cost("qwen3.7-flash", 0, 32_000), 0.000192);
+        approx_eq(calculate_cache_cost("qwen3.7-flash", 0, 256_000), 0.00512);
         approx_eq(
             calculate_cache_cost("qwen3.7-flash", 1_000_000, 1_000_000),
-            0.044,
+            0.29,
         );
 
         // Provider-prefixed alias resolves
