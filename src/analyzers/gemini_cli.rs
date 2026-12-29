@@ -221,6 +221,16 @@ fn extract_tool_stats(tool_calls: &[simd_json::OwnedValue]) -> Stats {
                 stats.lines_read += (paths.len() as u64) * 100;
                 stats.bytes_read += (paths.len() as u64) * 8000;
             }
+            "read_file" => {
+                stats.files_read += 1;
+                stats.lines_read += 100;
+                stats.bytes_read += 8000;
+            }
+            "write_file" => {
+                stats.files_added += 1;
+                stats.lines_added += 10;
+                stats.bytes_added += 800;
+            }
             "replace" => {
                 stats.files_edited += 1;
                 // Simple counting without complex content analysis
@@ -238,9 +248,11 @@ fn extract_tool_stats(tool_calls: &[simd_json::OwnedValue]) -> Stats {
         }
     }
 
-    // Use existing utility functions for line estimation
-    stats.lines_added = (stats.lines_edited / 2).max(1); // Simple estimate
-    stats.lines_deleted = (stats.lines_edited / 3).max(1); // Simple estimate
+    // Estimate add/delete splits for edits, only when something was edited.
+    if stats.lines_edited > 0 {
+        stats.lines_added += (stats.lines_edited / 2).max(1);
+        stats.lines_deleted += (stats.lines_edited / 3).max(1);
+    }
 
     stats
 }
