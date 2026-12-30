@@ -734,7 +734,15 @@ impl AnalyzerRegistry {
         }
 
         if analyzer.contribution_strategy() == ContributionStrategy::SessionDatabase {
-            return self.reload_changed_sessions(analyzer, changed_path);
+            // Keep what's loaded if this fails; the next change tries again. A full
+            // reload would fail too, and leave an empty view whose sessions still
+            // count as loaded.
+            return self
+                .reload_changed_sessions(analyzer, changed_path)
+                .or_else(|e| {
+                    eprintln!("Error refreshing {analyzer_name}: {e:#}");
+                    Ok(false)
+                });
         }
 
         // Create Arc<str> once for this update
@@ -1599,6 +1607,25 @@ mod tests {
     // =========================================================================
     // DIRTY FILE TRACKING TESTS
     // =========================================================================
+
+    #[test]
+    fn a_failed_refresh_keeps_what_a_session_database_loaded() {
+        let database = tempfile::NamedTempFile::new().unwrap();
+        let mut registry = AnalyzerRegistry::new();
+        // This analyzer doesn't implement `load_changed_sessions`, so it always fails.
+        registry.register(IncrementalSessionAnalyzer {
+            sources: Vec::new(),
+            messages_by_path: HashMap::new(),
+            strategy: ContributionStrategy::SessionDatabase,
+        });
+        let name = "incremental-sessions";
+        registry.update_cached_view(name, sample_stats(name).into_view());
+
+        let changed = registry.reload_file_incremental(name, database.path());
+        assert!(!changed.unwrap());
+        let view = registry.get_cached_view(name).unwrap();
+        assert_eq!(view.read().session_aggregates.len(), 1);
+    }
 
     #[test]
     fn only_deleting_the_database_itself_affects_its_stats() {

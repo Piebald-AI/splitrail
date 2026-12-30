@@ -1040,6 +1040,13 @@ impl Analyzer for PiebaldAnalyzer {
             let live = parse_database(&source.path, Some(&changed))?;
             merge_archive(live, &archive, Some(&changed))
         };
+        // A chat that came back empty couldn't be read, because the archive is damaged
+        // or Piebald changed its IDs in between. Leave it out, so it's tried again.
+        let loaded: HashSet<&str> = messages
+            .iter()
+            .map(|message| message.conversation_hash.as_str())
+            .collect();
+        current.retain(|id, _| loaded.contains(id.as_str()));
         Ok(ChangedSessions {
             versions: current,
             messages,

@@ -803,8 +803,24 @@ fn a_refresh_rereads_only_changed_chats() {
         execute("DELETE FROM messages WHERE parent_chat_id = 2; DELETE FROM chats WHERE id = 2");
         assert_eq!(refresh(), (vec![], vec![]));
 
-        std::fs::remove_file(usage_archive_path(&live.path)).unwrap();
+        let archive = usage_archive_path(&live.path);
+        std::fs::remove_file(&archive).unwrap();
         assert_eq!(refresh(), (vec![], vec!["2".to_string()]));
+
+        // An archive whose messages can't be read is tried again once it's repaired.
+        let (_deleted_directory, deleted) = fixture(PiebaldSchema::TypedParts);
+        renumber_as_deleted_chat(&deleted);
+        archive_beside(&live, &deleted.path);
+        let repair = |sql| {
+            Connection::open(&archive)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
+        repair("ALTER TABLE tool_execution_context RENAME TO broken");
+        assert_eq!(refresh(), (vec![], vec![]));
+        repair("ALTER TABLE broken RENAME TO tool_execution_context");
+        assert_eq!(refresh(), (chat("2", 4), vec![]));
     }
 }
 
