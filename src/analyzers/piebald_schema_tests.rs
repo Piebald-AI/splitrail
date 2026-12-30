@@ -747,6 +747,66 @@ fn turns_both_live_and_archived_are_counted_once() {
     assert_history(&parse_with_archive(&live));
 }
 
+/// A refresh rereads only the chats that changed, whichever way they changed.
+#[test]
+fn a_refresh_rereads_only_changed_chats() {
+    for schema in [PiebaldSchema::Legacy, PiebaldSchema::TypedParts] {
+        let (_directory, live) = fixture(schema);
+        let execute = |sql| {
+            Connection::open(&live.path)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
+        execute(
+            "INSERT INTO chats VALUES (2, 'Second', NULL, 1, '2026-05-02T12:00:00Z');
+             INSERT INTO messages (id, parent_chat_id, role, created_at, updated_at) VALUES
+                 (21, 2, 'user', '2026-05-02T12:00:00Z', '2026-05-02T12:00:00Z');",
+        );
+        // Load what changed since the last call, as (chat, message count) pairs.
+        let mut known = HashMap::new();
+        let mut refresh = || {
+            let changed = PiebaldAnalyzer::new()
+                .load_changed_sessions(&live, &known)
+                .unwrap();
+            let mut chats: HashMap<String, Vec<ConversationMessage>> = HashMap::new();
+            for message in changed.messages {
+                let chat = chats.entry(message.conversation_hash.clone()).or_default();
+                chat.push(message);
+            }
+            known.retain(|id, _| !changed.removed.contains(id));
+            let mut loaded: Vec<(String, usize)> = Vec::new();
+            for (id, messages) in chats {
+                loaded.push((id.clone(), messages.len()));
+                known.insert(id, SessionVersion::of(&messages));
+            }
+            loaded.sort();
+            (loaded, changed.removed)
+        };
+        let chat = |id: &str, messages| vec![(id.to_string(), messages)];
+
+        assert_eq!(refresh().0, [chat("1", 4), chat("2", 1)].concat());
+        assert_eq!(refresh(), (vec![], vec![]));
+
+        execute("UPDATE messages SET updated_at = '2026-05-03T12:00:00.5Z' WHERE id = 21");
+        assert_eq!(refresh(), (chat("2", 1), vec![]));
+
+        execute("UPDATE chats SET title = 'Renamed' WHERE id = 2");
+        assert_eq!(refresh(), (chat("2", 1), vec![]));
+
+        execute("DELETE FROM messages WHERE id = 1");
+        assert_eq!(refresh(), (chat("1", 3), vec![]));
+
+        // Piebald archives a chat's usage before deleting it, so nothing changes.
+        archive_beside(&live, &live.path);
+        execute("DELETE FROM messages WHERE parent_chat_id = 2; DELETE FROM chats WHERE id = 2");
+        assert_eq!(refresh(), (vec![], vec![]));
+
+        std::fs::remove_file(usage_archive_path(&live.path)).unwrap();
+        assert_eq!(refresh(), (vec![], vec!["2".to_string()]));
+    }
+}
+
 #[test]
 fn an_unreadable_archive_is_skipped_without_hiding_live_usage() {
     let (_live_directory, live) = fixture(PiebaldSchema::TypedParts);

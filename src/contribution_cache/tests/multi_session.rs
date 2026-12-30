@@ -1,10 +1,13 @@
 //! Tests for MultiSession contribution strategy (Piebald-style: 1 file = many sessions)
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::super::{ContributionCache, MultiSessionContribution, PathHash};
 use super::{make_empty_view, make_message};
+use crate::tui::logic::aggregate_sessions_from_messages;
+use crate::utils::{aggregate_by_date, fill_date_gaps};
 
 // ============================================================================
 // MultiSessionContribution Tests
@@ -301,4 +304,33 @@ fn test_file_deletion_multi_session() {
     // Stats should be cleared
     assert_eq!(view.num_conversations, 0);
     assert!(view.daily_stats.is_empty());
+}
+
+/// Swapping changed sessions into a view gives what a fresh load would.
+#[test]
+fn replacing_sessions_matches_a_fresh_load() {
+    let name: Arc<str> = Arc::from("TestAnalyzer");
+    let model = Some("claude-3-opus");
+    let first = make_message("a", model, 500, 200, 0.02, 1, "2025-01-15");
+    let next_day = make_message("a", model, 70, 30, 0.01, 2, "2025-01-16");
+    let other = make_message("b", Some("gpt-5"), 800, 300, 0.05, 3, "2025-01-16");
+    let gone = make_message("gone", model, 9, 9, 0.09, 9, "2025-01-15");
+    let sessions = |messages: &[_]| aggregate_sessions_from_messages(messages, Arc::clone(&name));
+
+    let mut view = make_empty_view("TestAnalyzer");
+    let old = [first.clone(), other.clone(), gone];
+    view.replace_sessions(&HashSet::new(), sessions(&old));
+    // "a" gains a message on another day, "gone" is deleted, "b" is untouched.
+    let stale = ["a", "gone"].map(String::from).into();
+    view.replace_sessions(&stale, sessions(&[first.clone(), next_day.clone()]));
+    fill_date_gaps(&mut view.daily_stats);
+
+    let messages = [first, next_day, other];
+    let json = |days| simd_json::to_string(days).unwrap();
+    assert_eq!(json(&view.daily_stats), json(&aggregate_by_date(&messages)));
+    assert_eq!(
+        format!("{:?}", view.session_aggregates),
+        format!("{:?}", sessions(&messages))
+    );
+    assert_eq!(view.num_conversations, 2);
 }

@@ -1,8 +1,9 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use walkdir::WalkDir;
@@ -11,9 +12,10 @@ use crate::contribution_cache::{
     ContributionCache, ContributionStrategy, MultiSessionContribution, PathHash,
     RemovedContribution, SessionHash, SingleMessageContribution, SingleSessionContribution,
 };
+use crate::tui::logic::aggregate_sessions_from_messages;
 use crate::types::{
     AgenticCodingToolStats, AnalyzerStatsView, ConversationMessage, DailyStats, ModelCounts,
-    SharedAnalyzerView, ToolCall, TuiStats,
+    SessionAggregate, SharedAnalyzerView, ToolCall, TuiStats,
 };
 
 /// VSCode GUI forks that might have extensions installed
@@ -157,6 +159,57 @@ pub struct DataSource {
     pub path: PathBuf,
 }
 
+/// What a session looked like when it was last read. A refresh rereads the
+/// session once any of this differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionVersion {
+    pub messages: u32,
+    pub last_change: DateTime<Utc>,
+    pub name: Option<String>,
+    pub project_path: Option<String>,
+}
+
+impl SessionVersion {
+    /// The version of a session with these `messages`, of which it needs at least one.
+    pub fn of(messages: &[ConversationMessage]) -> Self {
+        let last = messages
+            .iter()
+            .max_by_key(|message| message.date)
+            .expect("a session has at least one message");
+        Self {
+            messages: messages.len() as u32,
+            last_change: last.date,
+            name: last.session_name.clone(),
+            project_path: last.project_path.clone(),
+        }
+    }
+}
+
+/// The difference between a session database and what was last read from it.
+pub struct ChangedSessions {
+    /// Every message of each new or changed session.
+    pub messages: Vec<ConversationMessage>,
+    /// IDs of sessions that no longer exist.
+    pub removed: Vec<String>,
+}
+
+/// Aggregate `messages` by session, with the version of each.
+fn aggregate_sessions_with_versions(
+    mut messages: Vec<ConversationMessage>,
+    analyzer_name: &Arc<str>,
+) -> Vec<(SessionVersion, SessionAggregate)> {
+    messages.par_sort_by(|a, b| a.conversation_hash.cmp(&b.conversation_hash));
+    messages
+        .par_chunk_by(|a, b| a.conversation_hash == b.conversation_hash)
+        .flat_map_iter(|messages| {
+            let version = SessionVersion::of(messages);
+            aggregate_sessions_from_messages(messages, Arc::clone(analyzer_name))
+                .into_iter()
+                .map(move |session| (version.clone(), session))
+        })
+        .collect()
+}
+
 /// Main trait that all analyzers must implement
 #[async_trait]
 pub trait Analyzer: Send + Sync {
@@ -239,6 +292,17 @@ pub trait Analyzer: Send + Sync {
     /// - `SingleSession`: 1 file = 1 session (~72 bytes/file) - e.g., Claude Code, Cline
     /// - `MultiSession`: 1 file = many sessions (~100+ bytes/file) - e.g., Piebald
     fn contribution_strategy(&self) -> ContributionStrategy;
+
+    /// Read the sessions of `source` whose version isn't the one in `known`, by
+    /// session ID. Used with [`ContributionStrategy::SessionDatabase`].
+    /// Required for that strategy, so the default is an error.
+    fn load_changed_sessions(
+        &self,
+        _source: &DataSource,
+        _known: &HashMap<String, SessionVersion>,
+    ) -> Result<ChangedSessions> {
+        anyhow::bail!("{} can't reread single sessions", self.display_name())
+    }
 
     /// Remove analyzer-owned persistent state for a source that was deleted.
     fn remove_source_state(&self, _path: &Path) -> Result<()> {
@@ -502,6 +566,7 @@ impl AnalyzerRegistry {
             SingleMessage(Vec<(PathHash, SingleMessageContribution)>),
             SingleSession(Vec<(PathHash, SingleSessionContribution)>),
             MultiSession(Vec<(PathHash, MultiSessionContribution)>),
+            SessionDatabase,
         }
 
         // Get available analyzers with their sources (single discovery)
@@ -522,6 +587,25 @@ impl AnalyzerRegistry {
 
                 // Parse sources with path association preserved.
                 let grouped = analyzer.parse_sources_parallel_with_paths(&sources);
+
+                if strategy == ContributionStrategy::SessionDatabase {
+                    let mut view = AnalyzerStatsView {
+                        daily_stats: BTreeMap::new(),
+                        session_aggregates: Vec::new(),
+                        num_conversations: 0,
+                        analyzer_name: analyzer_name_arc,
+                    };
+                    for (path, messages) in grouped {
+                        let changed = ChangedSessions {
+                            messages,
+                            removed: Vec::new(),
+                        };
+                        self.apply_changed_sessions(&mut view, &path, changed);
+                    }
+                    crate::utils::fill_date_gaps(&mut view.daily_stats);
+                    let view = Arc::new(parking_lot::RwLock::new(view));
+                    return (name, CachedContributions::SessionDatabase, view);
+                }
 
                 // Compute contributions per source based on strategy
                 let (contributions, all_messages): (CachedContributions, Vec<Vec<_>>) =
@@ -566,6 +650,7 @@ impl AnalyzerRegistry {
                                 .unzip();
                             (CachedContributions::MultiSession(contribs), msgs)
                         }
+                        ContributionStrategy::SessionDatabase => unreachable!("returned above"),
                     };
 
                 let all_messages: Vec<_> = all_messages.into_iter().flatten().collect();
@@ -587,50 +672,39 @@ impl AnalyzerRegistry {
                     analyzer_name: name.clone(),
                 };
 
-                (
-                    name,
-                    contributions,
-                    Ok(stats) as Result<AgenticCodingToolStats>,
-                )
+                // Convert to view (drops messages)
+                (name, contributions, stats.into_view())
             })
             .collect();
 
         // Build views from results and cache contributions
         let mut all_views = Vec::new();
-        for (name, contributions, result) in all_results {
-            match result {
-                Ok(stats) => {
-                    // Cache file contributions based on type
-                    match contributions {
-                        CachedContributions::SingleMessage(contribs) => {
-                            for (path_hash, contribution) in contribs {
-                                self.contribution_cache
-                                    .insert_single_message(path_hash, contribution);
-                            }
-                        }
-                        CachedContributions::SingleSession(contribs) => {
-                            for (path_hash, contribution) in contribs {
-                                self.contribution_cache
-                                    .insert_single_session(path_hash, contribution);
-                            }
-                        }
-                        CachedContributions::MultiSession(contribs) => {
-                            for (path_hash, contribution) in contribs {
-                                self.contribution_cache
-                                    .insert_multi_session(path_hash, contribution);
-                            }
-                        }
+        for (name, contributions, view) in all_results {
+            // Cache file contributions based on type
+            match contributions {
+                CachedContributions::SingleMessage(contribs) => {
+                    for (path_hash, contribution) in contribs {
+                        self.contribution_cache
+                            .insert_single_message(path_hash, contribution);
                     }
-                    // Convert to view (drops messages)
-                    let view = stats.into_view();
-                    // Cache the view for incremental updates
-                    self.analyzer_views_cache.insert(name, view.clone());
-                    all_views.push(view);
                 }
-                Err(e) => {
-                    eprintln!("⚠️  Error analyzing {} data: {}", name, e);
+                CachedContributions::SingleSession(contribs) => {
+                    for (path_hash, contribution) in contribs {
+                        self.contribution_cache
+                            .insert_single_session(path_hash, contribution);
+                    }
                 }
+                CachedContributions::MultiSession(contribs) => {
+                    for (path_hash, contribution) in contribs {
+                        self.contribution_cache
+                            .insert_multi_session(path_hash, contribution);
+                    }
+                }
+                CachedContributions::SessionDatabase => {}
             }
+            // Cache the view for incremental updates
+            self.analyzer_views_cache.insert(name, view.clone());
+            all_views.push(view);
         }
 
         // Shrink caches after bulk insertion
@@ -666,6 +740,10 @@ impl AnalyzerRegistry {
             self.drop_contribution(analyzer_name, &superseded);
             // Uploads parse every dirty path, so the replaced file must not stay there.
             self.dirty_files_for_upload.remove(&superseded);
+        }
+
+        if analyzer.contribution_strategy() == ContributionStrategy::SessionDatabase {
+            return self.reload_changed_sessions(analyzer, changed_path);
         }
 
         // Create Arc<str> once for this update
@@ -766,9 +844,57 @@ impl AnalyzerRegistry {
                 }
                 view.add_multi_session_contribution(&new_contribution);
             }
+            ContributionStrategy::SessionDatabase => unreachable!("returned above"),
         }
 
         Ok(())
+    }
+
+    /// Reread the sessions of the database at `path` that changed since the last
+    /// time, and swap them into the analyzer's view.
+    fn reload_changed_sessions(&self, analyzer: &dyn Analyzer, path: &Path) -> Result<()> {
+        let Some(view) = self.get_cached_view(analyzer.display_name()) else {
+            return Ok(());
+        };
+        let known = self
+            .contribution_cache
+            .session_versions
+            .get(&PathHash::new(path))
+            .map(|versions| versions.clone())
+            .unwrap_or_default();
+        let source = DataSource {
+            path: path.to_path_buf(),
+        };
+        // Read before locking the view, which the TUI needs in order to draw.
+        let changed = analyzer.load_changed_sessions(&source, &known)?;
+        self.apply_changed_sessions(&mut view.write(), path, changed);
+        Ok(())
+    }
+
+    /// Swap `changed` into `view` and remember the new versions.
+    fn apply_changed_sessions(
+        &self,
+        view: &mut AnalyzerStatsView,
+        path: &Path,
+        changed: ChangedSessions,
+    ) {
+        let sessions = aggregate_sessions_with_versions(changed.messages, &view.analyzer_name);
+        let mut versions = self
+            .contribution_cache
+            .session_versions
+            .entry(PathHash::new(path))
+            .or_default();
+        for id in &changed.removed {
+            versions.remove(id);
+        }
+        let mut stale: HashSet<String> = changed.removed.into_iter().collect();
+        let mut fresh = Vec::with_capacity(sessions.len());
+        for (version, session) in sessions {
+            stale.insert(session.session_id.clone());
+            versions.insert(session.session_id.clone(), version);
+            fresh.push(session);
+        }
+        view.replace_sessions(&stale, fresh);
     }
 
     pub fn requires_full_reload_for_source_change(&self, analyzer_name: &str) -> bool {
@@ -792,6 +918,17 @@ impl AnalyzerRegistry {
     /// Restore any source hidden by a deleted log. Return false to request a full
     /// reload if the file wasn't cached or its replacement couldn't be read.
     pub fn remove_file_from_cache(&self, analyzer_name: &str, path: &std::path::Path) -> bool {
+        // Piebald's folder holds more than its database, such as the temporary files
+        // Cloud Sync deletes all day. Reloading for those would never end.
+        let versions = &self.contribution_cache.session_versions;
+        if !versions.is_empty()
+            && !versions.contains_key(&PathHash::new(path))
+            && self
+                .get_analyzer_by_display_name(analyzer_name)
+                .is_some_and(|a| a.contribution_strategy() == ContributionStrategy::SessionDatabase)
+        {
+            return true;
+        }
         let removed = self.drop_contribution(analyzer_name, path);
         if let Some(analyzer) = self.get_analyzer_by_display_name(analyzer_name) {
             for sibling in analyzer.superseded_sources(path) {
@@ -1470,6 +1607,26 @@ mod tests {
     // =========================================================================
     // DIRTY FILE TRACKING TESTS
     // =========================================================================
+
+    #[test]
+    fn deleting_other_files_does_not_reload_a_session_database() {
+        let database = PathBuf::from("/fake/app.db");
+        let mut registry = AnalyzerRegistry::new();
+        registry.register(IncrementalSessionAnalyzer {
+            sources: vec![database.clone()],
+            messages_by_path: HashMap::from([(
+                database.clone(),
+                sample_stats("incremental-sessions").messages,
+            )]),
+            strategy: ContributionStrategy::SessionDatabase,
+        });
+        registry.load_all_stats_views_parallel().unwrap();
+
+        // True means no reload is needed.
+        let delete = |path| registry.remove_file_from_cache("incremental-sessions", path);
+        assert!(delete(Path::new("/fake/sync/upload-1")));
+        assert!(!delete(&database));
+    }
 
     #[test]
     fn test_mark_file_dirty_and_clear() {
