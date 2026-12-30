@@ -1,6 +1,5 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -164,48 +163,40 @@ pub struct DataSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionVersion {
     pub messages: u32,
-    pub last_change: DateTime<Utc>,
+    pub last_change: String,
     pub name: Option<String>,
     pub project_path: Option<String>,
 }
 
-impl SessionVersion {
-    /// The version of a session with these `messages`, of which it needs at least one.
-    pub fn of(messages: &[ConversationMessage]) -> Self {
-        let last = messages
-            .iter()
-            .max_by_key(|message| message.date)
-            .expect("a session has at least one message");
-        Self {
-            messages: messages.len() as u32,
-            last_change: last.date,
-            name: last.session_name.clone(),
-            project_path: last.project_path.clone(),
-        }
-    }
-}
-
 /// The difference between a session database and what was last read from it.
 pub struct ChangedSessions {
-    /// Every message of each new or changed session.
+    /// The current version of each new or changed session, by session ID.
+    pub versions: HashMap<String, SessionVersion>,
+    /// Every message of those sessions.
     pub messages: Vec<ConversationMessage>,
     /// IDs of sessions that no longer exist.
     pub removed: Vec<String>,
 }
 
-/// Aggregate `messages` by session, with the version of each.
-fn aggregate_sessions_with_versions(
+/// Aggregate the messages of a session database, giving one aggregate per session.
+fn aggregate_database_sessions(
     mut messages: Vec<ConversationMessage>,
     analyzer_name: &Arc<str>,
-) -> Vec<(SessionVersion, SessionAggregate)> {
+) -> Vec<SessionAggregate> {
     messages.par_sort_by(|a, b| a.conversation_hash.cmp(&b.conversation_hash));
     messages
-        .par_chunk_by(|a, b| a.conversation_hash == b.conversation_hash)
+        .par_chunk_by_mut(|a, b| a.conversation_hash == b.conversation_hash)
         .flat_map_iter(|messages| {
-            let version = SessionVersion::of(messages);
+            // A session belongs to one project, but a usage archive may lack its
+            // path. Sessions are aggregated per project, so archived messages would
+            // split off and count as a second conversation. Live messages come first.
+            let project_hash = messages[0].project_hash.clone();
+            let project_path = messages[0].project_path.clone();
+            for message in messages.iter_mut().skip(1) {
+                message.project_hash.clone_from(&project_hash);
+                message.project_path.clone_from(&project_path);
+            }
             aggregate_sessions_from_messages(messages, Arc::clone(analyzer_name))
-                .into_iter()
-                .map(move |session| (version.clone(), session))
         })
         .collect()
 }
@@ -586,8 +577,6 @@ impl AnalyzerRegistry {
                 let analyzer_name_arc: Arc<str> = Arc::from(name.as_str());
 
                 // Parse sources with path association preserved.
-                let grouped = analyzer.parse_sources_parallel_with_paths(&sources);
-
                 if strategy == ContributionStrategy::SessionDatabase {
                     let mut view = AnalyzerStatsView {
                         daily_stats: BTreeMap::new(),
@@ -595,17 +584,18 @@ impl AnalyzerRegistry {
                         num_conversations: 0,
                         analyzer_name: analyzer_name_arc,
                     };
-                    for (path, messages) in grouped {
-                        let changed = ChangedSessions {
-                            messages,
-                            removed: Vec::new(),
-                        };
-                        self.apply_changed_sessions(&mut view, &path, changed);
+                    for source in &sources {
+                        // With nothing known yet, every session counts as changed.
+                        match analyzer.load_changed_sessions(source, &HashMap::new()) {
+                            Ok(all) => self.apply_changed_sessions(&mut view, &source.path, all),
+                            Err(e) => eprintln!("Failed to parse {name} source {source:?}: {e}"),
+                        }
                     }
-                    crate::utils::fill_date_gaps(&mut view.daily_stats);
                     let view = Arc::new(parking_lot::RwLock::new(view));
                     return (name, CachedContributions::SessionDatabase, view);
                 }
+
+                let grouped = analyzer.parse_sources_parallel_with_paths(&sources);
 
                 // Compute contributions per source based on strategy
                 let (contributions, all_messages): (CachedContributions, Vec<Vec<_>>) =
@@ -719,18 +709,19 @@ impl AnalyzerRegistry {
     /// O(1) update - only reparses the changed file, subtracts old contribution,
     /// adds new contribution. No cloning needed thanks to RwLock.
     /// Uses sequential parsing (no threadpool) since it's just one file.
+    /// Returns false if the view is still up to date as it was.
     pub fn reload_file_incremental(
         &self,
         analyzer_name: &str,
         changed_path: &std::path::Path,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let analyzer = self
             .get_analyzer_by_display_name(analyzer_name)
             .ok_or_else(|| anyhow::anyhow!("Analyzer not found: {}", analyzer_name))?;
 
         // Skip invalid paths (directories, wrong file types, etc.)
         if !analyzer.is_valid_data_path(changed_path) {
-            return Ok(());
+            return Ok(false);
         }
 
         // Mark file as dirty for incremental upload (only for valid data paths)
@@ -847,14 +838,14 @@ impl AnalyzerRegistry {
             ContributionStrategy::SessionDatabase => unreachable!("returned above"),
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Reread the sessions of the database at `path` that changed since the last
-    /// time, and swap them into the analyzer's view.
-    fn reload_changed_sessions(&self, analyzer: &dyn Analyzer, path: &Path) -> Result<()> {
+    /// time, and swap them into the analyzer's view. Returns whether any did.
+    fn reload_changed_sessions(&self, analyzer: &dyn Analyzer, path: &Path) -> Result<bool> {
         let Some(view) = self.get_cached_view(analyzer.display_name()) else {
-            return Ok(());
+            return Ok(false);
         };
         let known = self
             .contribution_cache
@@ -867,8 +858,11 @@ impl AnalyzerRegistry {
         };
         // Read before locking the view, which the TUI needs in order to draw.
         let changed = analyzer.load_changed_sessions(&source, &known)?;
+        if changed.versions.is_empty() && changed.removed.is_empty() {
+            return Ok(false);
+        }
         self.apply_changed_sessions(&mut view.write(), path, changed);
-        Ok(())
+        Ok(true)
     }
 
     /// Swap `changed` into `view` and remember the new versions.
@@ -878,7 +872,7 @@ impl AnalyzerRegistry {
         path: &Path,
         changed: ChangedSessions,
     ) {
-        let sessions = aggregate_sessions_with_versions(changed.messages, &view.analyzer_name);
+        let fresh = aggregate_database_sessions(changed.messages, &view.analyzer_name);
         let mut versions = self
             .contribution_cache
             .session_versions
@@ -888,13 +882,10 @@ impl AnalyzerRegistry {
             versions.remove(id);
         }
         let mut stale: HashSet<String> = changed.removed.into_iter().collect();
-        let mut fresh = Vec::with_capacity(sessions.len());
-        for (version, session) in sessions {
-            stale.insert(session.session_id.clone());
-            versions.insert(session.session_id.clone(), version);
-            fresh.push(session);
-        }
+        stale.extend(changed.versions.keys().cloned());
+        versions.extend(changed.versions);
         view.replace_sessions(&stale, fresh);
+        crate::utils::fill_date_gaps(&mut view.daily_stats);
     }
 
     pub fn requires_full_reload_for_source_change(&self, analyzer_name: &str) -> bool {
@@ -915,20 +906,21 @@ impl AnalyzerRegistry {
         }
     }
 
-    /// Restore any source hidden by a deleted log. Return false to request a full
-    /// reload if the file wasn't cached or its replacement couldn't be read.
-    pub fn remove_file_from_cache(&self, analyzer_name: &str, path: &std::path::Path) -> bool {
-        // Piebald's folder holds more than its database, such as the temporary files
-        // Cloud Sync deletes all day. Reloading for those would never end.
+    /// Whether a deleted file was never part of the analyzer's stats. Piebald's
+    /// folder holds more than its database, such as the temporary files Cloud Sync
+    /// deletes all day, and reloading for each of those would never end.
+    pub fn deletion_is_unrelated(&self, analyzer_name: &str, path: &Path) -> bool {
         let versions = &self.contribution_cache.session_versions;
-        if !versions.is_empty()
+        !versions.is_empty()
             && !versions.contains_key(&PathHash::new(path))
             && self
                 .get_analyzer_by_display_name(analyzer_name)
                 .is_some_and(|a| a.contribution_strategy() == ContributionStrategy::SessionDatabase)
-        {
-            return true;
-        }
+    }
+
+    /// Restore any source hidden by a deleted log. Return false to request a full
+    /// reload if the file wasn't cached or its replacement couldn't be read.
+    pub fn remove_file_from_cache(&self, analyzer_name: &str, path: &std::path::Path) -> bool {
         let removed = self.drop_contribution(analyzer_name, path);
         if let Some(analyzer) = self.get_analyzer_by_display_name(analyzer_name) {
             for sibling in analyzer.superseded_sources(path) {
@@ -1609,23 +1601,20 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn deleting_other_files_does_not_reload_a_session_database() {
+    fn only_deleting_the_database_itself_affects_its_stats() {
         let database = PathBuf::from("/fake/app.db");
         let mut registry = AnalyzerRegistry::new();
         registry.register(IncrementalSessionAnalyzer {
-            sources: vec![database.clone()],
-            messages_by_path: HashMap::from([(
-                database.clone(),
-                sample_stats("incremental-sessions").messages,
-            )]),
+            sources: Vec::new(),
+            messages_by_path: HashMap::new(),
             strategy: ContributionStrategy::SessionDatabase,
         });
-        registry.load_all_stats_views_parallel().unwrap();
+        let versions = &registry.contribution_cache.session_versions;
+        versions.insert(PathHash::new(&database), HashMap::new());
 
-        // True means no reload is needed.
-        let delete = |path| registry.remove_file_from_cache("incremental-sessions", path);
-        assert!(delete(Path::new("/fake/sync/upload-1")));
-        assert!(!delete(&database));
+        let unrelated = |path| registry.deletion_is_unrelated("incremental-sessions", path);
+        assert!(unrelated(Path::new("/fake/sync/upload-1")));
+        assert!(!unrelated(&database));
     }
 
     #[test]

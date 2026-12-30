@@ -110,12 +110,16 @@ fn merge_archive(
                     .filter(|message| seen.insert(message.global_hash.clone())),
             );
         }
-        Err(error) => crate::utils::warn_once(format!(
-            "Skipping unreadable Piebald usage archive {}: {error:#}",
-            archive.display()
-        )),
+        Err(error) => warn_unreadable_archive(archive, &error),
     }
     messages
+}
+
+fn warn_unreadable_archive(archive: &Path, error: &anyhow::Error) {
+    crate::utils::warn_once(format!(
+        "Skipping unreadable Piebald usage archive {}: {error:#}",
+        archive.display()
+    ));
 }
 
 /// Open Piebald's database in read-only mode.
@@ -879,9 +883,7 @@ fn deduplicate_turns(messages: Vec<ConversationMessage>) -> Vec<ConversationMess
     crate::utils::deduplicate_by_global_hash(messages)
 }
 
-/// The state of every chat that has messages, by stable ID. It has to equal
-/// [`SessionVersion::of`] the same chat's parsed messages, or an unchanged chat
-/// would be reread on every refresh.
+/// The state of every chat that has messages, by stable ID.
 ///
 /// This reads each message's timestamp, but builds no messages, which is what
 /// makes a full load slow. `chats` has no cheaper signal: its own timestamps
@@ -906,9 +908,11 @@ fn session_versions(path: &Path) -> Result<HashMap<String, SessionVersion>> {
         .into_iter()
         .filter_map(|chat| {
             let (messages, last_change) = activity.remove(&chat.id)?;
+            // Compared as text: a timestamp that can't be parsed only costs its own
+            // message, not the chat.
             let version = SessionVersion {
                 messages,
-                last_change: parse_timestamp(&last_change)?,
+                last_change,
                 name: chat.title,
                 project_path: chat.project_directory,
             };
@@ -1011,12 +1015,14 @@ impl Analyzer for PiebaldAnalyzer {
     ) -> Result<ChangedSessions> {
         let archive = usage_archive_path(&source.path);
         // A deleted chat lives on in the archive. Live chats go in last, so they
-        // win for a chat that's in both. A bad archive is reported when it's parsed.
-        let mut current = if archive.is_file() {
-            session_versions(&archive).unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        // win for a chat that's in both.
+        let mut current = HashMap::new();
+        if archive.is_file() {
+            match session_versions(&archive) {
+                Ok(archived) => current = archived,
+                Err(error) => warn_unreadable_archive(&archive, &error),
+            }
+        }
         current.extend(session_versions(&source.path)?);
 
         let removed = known
@@ -1025,14 +1031,20 @@ impl Analyzer for PiebaldAnalyzer {
             .cloned()
             .collect();
         current.retain(|id, version| known.get(id) != Some(version));
-        let changed: HashSet<String> = current.into_keys().collect();
+        // Versions are read before messages. A message that arrives in between makes
+        // the version look old, so the next refresh rereads the chat.
+        let changed: HashSet<String> = current.keys().cloned().collect();
         let messages = if changed.is_empty() {
             Vec::new()
         } else {
             let live = parse_database(&source.path, Some(&changed))?;
             merge_archive(live, &archive, Some(&changed))
         };
-        Ok(ChangedSessions { messages, removed })
+        Ok(ChangedSessions {
+            versions: current,
+            messages,
+            removed,
+        })
     }
 
     fn parse_sources_parallel(&self, sources: &[DataSource]) -> Vec<ConversationMessage> {

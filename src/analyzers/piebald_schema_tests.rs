@@ -769,17 +769,14 @@ fn a_refresh_rereads_only_changed_chats() {
             let changed = PiebaldAnalyzer::new()
                 .load_changed_sessions(&live, &known)
                 .unwrap();
-            let mut chats: HashMap<String, Vec<ConversationMessage>> = HashMap::new();
-            for message in changed.messages {
-                let chat = chats.entry(message.conversation_hash.clone()).or_default();
-                chat.push(message);
+            let mut loaded: Vec<(String, usize)> = Vec::new();
+            for id in changed.versions.keys() {
+                let messages = changed.messages.iter();
+                let count = messages.filter(|m| m.conversation_hash == *id).count();
+                loaded.push((id.clone(), count));
             }
             known.retain(|id, _| !changed.removed.contains(id));
-            let mut loaded: Vec<(String, usize)> = Vec::new();
-            for (id, messages) in chats {
-                loaded.push((id.clone(), messages.len()));
-                known.insert(id, SessionVersion::of(&messages));
-            }
+            known.extend(changed.versions);
             loaded.sort();
             (loaded, changed.removed)
         };
@@ -794,8 +791,12 @@ fn a_refresh_rereads_only_changed_chats() {
         execute("UPDATE chats SET title = 'Renamed' WHERE id = 2");
         assert_eq!(refresh(), (chat("2", 1), vec![]));
 
-        execute("DELETE FROM messages WHERE id = 1");
+        // One bad timestamp loses that message, not the chat.
+        execute("UPDATE messages SET updated_at = 'x' WHERE id = 2");
         assert_eq!(refresh(), (chat("1", 3), vec![]));
+
+        execute("DELETE FROM messages WHERE id IN (1, 2)");
+        assert_eq!(refresh(), (chat("1", 2), vec![]));
 
         // Piebald archives a chat's usage before deleting it, so nothing changes.
         archive_beside(&live, &live.path);
