@@ -290,7 +290,7 @@ pub trait Analyzer: Send + Sync {
     /// Returns the contribution caching strategy for this analyzer.
     /// - `SingleMessage`: 1 file = 1 message (~40 bytes/file) - e.g., OpenCode
     /// - `SingleSession`: 1 file = 1 session (~72 bytes/file) - e.g., Claude Code, Cline
-    /// - `MultiSession`: 1 file = many sessions (~100+ bytes/file) - e.g., Piebald
+    /// - `MultiSession`: 1 file = many sessions (~100+ bytes/file) - e.g., OpenCode SQLite
     fn contribution_strategy(&self) -> ContributionStrategy;
 
     /// Read the sessions of `source` whose version isn't the one in `known`, by

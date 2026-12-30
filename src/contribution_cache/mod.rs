@@ -3,7 +3,7 @@
 //! Provides memory-efficient caching strategies for different analyzer types:
 //! - [`SingleMessageContribution`]: 32 bytes for 1-message-per-file analyzers (OpenCode)
 //! - [`SingleSessionContribution`]: ~72 bytes for 1-session-per-file analyzers (most)
-//! - [`MultiSessionContribution`]: ~100+ bytes for all-in-one-file analyzers (Piebald)
+//! - [`MultiSessionContribution`]: ~100+ bytes for all-in-one-file analyzers (OpenCode SQLite)
 
 mod multi_session;
 mod single_message;
@@ -138,7 +138,7 @@ pub enum ContributionStrategy {
     /// Uses `SingleSessionContribution` (~72 bytes per file)
     SingleSession,
 
-    /// 1 file = many sessions (e.g., Piebald with SQLite)
+    /// 1 file = many sessions (e.g., OpenCode with SQLite)
     /// Uses `MultiSessionContribution` (~100+ bytes per file)
     MultiSession,
 
