@@ -15,7 +15,7 @@ use crate::tui::UploadStatus;
 use crate::types::MultiAnalyzerStatsView;
 use crate::upload;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WatcherEvent {
     /// A file was created or modified (analyzer name, file path)
     FileChanged(String, PathBuf),
@@ -23,6 +23,23 @@ pub enum WatcherEvent {
     FileDeleted(String, PathBuf),
     /// An error occurred
     Error(String),
+}
+
+/// Keep only the last of each group of equal events, in their original order.
+///
+/// Handling a change rereads the whole file as it is now, so one reread covers
+/// every earlier change to it. SQLite makes this matter: merging its write log
+/// into Piebald's `app.db` fires dozens of change events, and each used to queue
+/// its own reread of the entire history. The queue grew faster than it emptied,
+/// which kept a core busy and left other tools' updates waiting behind it.
+///
+/// A change and a deletion of the same file are different events. Both stay, so
+/// whichever happened last is still handled last.
+pub fn drop_repeated_events(events: &mut Vec<WatcherEvent>) {
+    let mut seen = HashSet::new();
+    events.reverse();
+    events.retain(|event| seen.insert(event.clone()));
+    events.reverse();
 }
 
 pub struct FileWatcher {
@@ -457,6 +474,23 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn drop_repeated_events_keeps_the_last_of_each() {
+        let changed = |name: &str| WatcherEvent::FileChanged("Piebald".into(), name.into());
+        let deleted = |name: &str| WatcherEvent::FileDeleted("Piebald".into(), name.into());
+
+        let mut events = vec![changed("app.db"); 100];
+        events.push(changed("other"));
+        events.push(changed("app.db"));
+        drop_repeated_events(&mut events);
+        assert_eq!(events, [changed("other"), changed("app.db")]);
+
+        // The file is gone at the end, so its deletion has to come last.
+        let mut events = vec![deleted("a"), changed("a"), deleted("a")];
+        drop_repeated_events(&mut events);
+        assert_eq!(events, [changed("a"), deleted("a")]);
     }
 
     #[tokio::test]

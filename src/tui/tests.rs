@@ -1271,6 +1271,68 @@ fn aggregate_table_wraps_model_column_on_narrow_terminal() {
     assert!(rendered.contains("b 50.0%"));
 }
 
+/// With enough models, the totals row used to be taller than the table, and
+/// selecting it (the End key) blanked every row.
+#[test]
+fn aggregate_table_shows_recent_days_when_long_totals_are_selected() {
+    let day = |date: &str, models: std::ops::Range<usize>| {
+        let stats = DailyStats {
+            date: CompactDate::from_str(date).unwrap(),
+            models: models.map(|i| (format!("model-{i:03}"), 1)).collect(),
+            ..DailyStats::default()
+        };
+        (date.to_string(), stats)
+    };
+    let view = AnalyzerStatsView {
+        // One day alone is too tall for the table, and so are the totals.
+        daily_stats: BTreeMap::from([day("2025-01-01", 0..90), day("2025-01-02", 90..91)]),
+        session_aggregates: Vec::new(),
+        num_conversations: 2,
+        analyzer_name: Arc::from("Piebald"),
+    };
+    let format_options = crate::utils::NumberFormatOptions {
+        use_comma: false,
+        use_human: false,
+        locale: "en".to_string(),
+        currency_symbol: "$".to_string(),
+        cost_decimal_places: 2,
+        decimal_places: 2,
+    };
+    let render = |selected| {
+        let mut terminal = Terminal::new(TestBackend::new(160, 14)).unwrap();
+        let mut table_state = TableState::default().with_selected(selected);
+        terminal
+            .draw(|frame| {
+                draw_aggregate_stats_table(
+                    frame,
+                    frame.area(),
+                    &view,
+                    &format_options,
+                    &mut table_state,
+                    AggregateViewMode::Daily,
+                    "",
+                    false,
+                    false,
+                    Color::Cyan,
+                    &HashSet::new(),
+                    false,
+                    ModelUsageShareMetric::Tokens,
+                );
+            })
+            .unwrap();
+        terminal.backend().to_string()
+    };
+
+    // Rows: two days, the separator, the totals.
+    let totals = render(3);
+    assert!(totals.contains("Total (2d)"), "{totals}");
+    assert!(totals.contains("1/2/2025"), "{totals}");
+    assert!(totals.contains('…'), "{totals}");
+
+    let tall_day = render(0);
+    assert!(tall_day.contains("1/1/2025"), "{tall_day}");
+}
+
 #[test]
 fn model_filter_recalculates_stats_and_sessions() {
     let date = CompactDate::from_str("2025-01-01").unwrap();
