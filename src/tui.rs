@@ -11,7 +11,7 @@ use crate::types::{
 use crate::utils::{
     NumberFormatOptions, format_date_for_display, format_number, format_number_fit,
 };
-use crate::watcher::{FileWatcher, RealtimeStatsManager, WatcherEvent};
+use crate::watcher::{FileWatcher, RealtimeStatsManager, WatcherEvent, drop_repeated_events};
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -1055,9 +1055,15 @@ pub fn run_tui(
     let (watcher_tx, mut watcher_rx) = mpsc::unbounded_channel::<WatcherEvent>();
 
     tokio::spawn(async move {
-        while let Some(event) = watcher_rx.recv().await {
-            if let Err(e) = stats_manager.handle_watcher_event(event).await {
-                eprintln!("Error handling watcher event: {e}");
+        // Take everything that queued up while the last batch was handled, so
+        // repeats of one file's event are handled once.
+        let mut events = Vec::new();
+        while watcher_rx.recv_many(&mut events, 1024).await > 0 {
+            drop_repeated_events(&mut events);
+            for event in events.drain(..) {
+                if let Err(e) = stats_manager.handle_watcher_event(event).await {
+                    eprintln!("Error handling watcher event: {e}");
+                }
             }
         }
         // Persist cache when TUI exits
@@ -2600,6 +2606,32 @@ fn wrap_model_usage_text(text: &str, width: usize, style: Style) -> Text<'static
     )
 }
 
+/// Wrap a model list like [`wrap_model_usage_text`], but keep at most `max_lines`
+/// lines, ending the last one with "…" when some were cut.
+///
+/// ratatui draws a table row only when all of it fits, and scrolls until the
+/// selected row does. Selecting a row taller than the table therefore scrolls
+/// every row away and leaves the whole table blank. Models are listed largest
+/// share first, so cutting the end drops the least-used ones.
+fn fit_model_usage_text(text: &str, width: usize, style: Style, max_lines: usize) -> Text<'static> {
+    let mut wrapped = wrap_model_usage_text(text, width, style);
+    let max_lines = max_lines.max(1);
+    if wrapped.height() > max_lines {
+        wrapped.lines.truncate(max_lines);
+        if let Some(last) = wrapped.lines.last_mut() {
+            // Leave a column for the "…", which the table would otherwise clip
+            // when the line already fills the cell.
+            let line = last.to_string();
+            let kept = split_terminal_text(&line, width.saturating_sub(1).max(1))
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            *last = Line::styled(format!("{kept}…"), style);
+        }
+    }
+    wrapped
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_aggregate_stats_table(
     frame: &mut Frame,
@@ -2798,6 +2830,14 @@ fn draw_aggregate_stats_table(
         let shrink = overflow.min(models_column_width.saturating_sub(MODELS_COL_MIN_WIDTH));
         models_column_width -= shrink;
     }
+
+    let header_height = if show("models") {
+        wrap_model_usage_text(&model_usage_header, models_column_width, Style::default()).height()
+    } else {
+        1
+    };
+    let block = Block::default().title("");
+    let body_height = (block.inner(area).height as usize).saturating_sub(header_height);
 
     let mut rows = Vec::new();
     let mut total_cost_cents: u64 = 0;
@@ -3014,10 +3054,11 @@ fn draw_aggregate_stats_table(
         }
         .right_aligned();
 
-        let models_cell = wrap_model_usage_text(
+        let models_cell = fit_model_usage_text(
             &models,
             models_column_width,
             Style::default().add_modifier(Modifier::DIM),
+            body_height,
         );
         let row_height = models_cell.height().clamp(1, u16::MAX as usize) as u16;
 
@@ -3112,11 +3153,6 @@ fn draw_aggregate_stats_table(
             Style::default().add_modifier(Modifier::BOLD),
         )));
     }
-    let header_height = if show("models") {
-        wrap_model_usage_text(&model_usage_header, models_column_width, Style::default()).height()
-    } else {
-        1
-    };
     let header = Row::new(header_cells)
         .style(Style::default().add_modifier(Modifier::BOLD))
         .height(header_height.clamp(1, u16::MAX as usize) as u16);
@@ -3274,18 +3310,19 @@ fn draw_aggregate_stats_table(
             Style::default().add_modifier(Modifier::DIM),
         ))));
     }
+    let mut total_row_height = 1;
     if show("models") {
-        totals_cells.push(Cell::new(wrap_model_usage_text(
+        // The totals list every model ever used, so a long history would fill the
+        // table. Half of it leaves the newest periods in view above the totals.
+        let models_cell = fit_model_usage_text(
             &all_models_text,
             models_column_width,
             Style::default().add_modifier(Modifier::DIM),
-        )));
+            body_height / 2,
+        );
+        total_row_height = models_cell.height();
+        totals_cells.push(Cell::new(models_cell));
     }
-    let total_row_height = if show("models") {
-        wrap_model_usage_text(&all_models_text, models_column_width, Style::default()).height()
-    } else {
-        1
-    };
     rows.push(Row::new(totals_cells).height(total_row_height.clamp(1, u16::MAX as usize) as u16));
 
     // Save the row count before moving rows into the table
@@ -3323,7 +3360,7 @@ fn draw_aggregate_stats_table(
     }
     let table = Table::new(rows, widths)
         .header(header)
-        .block(Block::default().title(""))
+        .block(block)
         .row_highlight_style(Style::default().fg(accent))
         .flex(Flex::Start)
         .column_spacing(2);
