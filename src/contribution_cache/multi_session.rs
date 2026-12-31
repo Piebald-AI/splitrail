@@ -12,7 +12,7 @@ use crate::utils::aggregate_by_date;
 // ============================================================================
 
 /// Full contribution for multi-session-per-file analyzers.
-/// Used when a single file contains multiple conversations (e.g., Piebald SQLite).
+/// Used when a single file contains multiple conversations (e.g., OpenCode SQLite).
 #[derive(Debug, Clone, Default)]
 pub struct MultiSessionContribution {
     /// Session aggregates from this file

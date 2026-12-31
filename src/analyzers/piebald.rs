@@ -6,7 +6,7 @@
 //! usage archive beside the database, which Splitrail reads together with the
 //! live one; see [`usage_archive_path`].
 
-use crate::analyzer::{Analyzer, DataSource};
+use crate::analyzer::{Analyzer, ChangedSessions, DataSource, SessionVersion};
 use crate::contribution_cache::ContributionStrategy;
 use crate::models::{
     InputTokenSemantics, PromptTokens, ServiceTier, calculate_total_cost_for_service_tier_at,
@@ -17,6 +17,7 @@ use crate::utils::hash_text;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -76,6 +77,7 @@ fn usage_archive_path(database: &Path) -> PathBuf {
 }
 
 /// Append archived turns that `messages`, parsed from the live database, lacks.
+/// With `only`, just those chats' turns, by stable ID.
 ///
 /// Turns are matched by `global_hash` (creation time plus stable message ID), the
 /// key Splitrail Cloud deduplicates uploads by. A turn that is archived and still
@@ -91,11 +93,12 @@ fn usage_archive_path(database: &Path) -> PathBuf {
 fn merge_archive(
     mut messages: Vec<ConversationMessage>,
     archive: &Path,
+    only: Option<&HashSet<String>>,
 ) -> Vec<ConversationMessage> {
     if !archive.is_file() {
         return messages;
     }
-    match parse_database(archive) {
+    match parse_database(archive, only) {
         Ok(archived) => {
             let mut seen: HashSet<String> = messages
                 .iter()
@@ -107,12 +110,16 @@ fn merge_archive(
                     .filter(|message| seen.insert(message.global_hash.clone())),
             );
         }
-        Err(error) => crate::utils::warn_once(format!(
-            "Skipping unreadable Piebald usage archive {}: {error:#}",
-            archive.display()
-        )),
+        Err(error) => warn_unreadable_archive(archive, &error),
     }
     messages
+}
+
+fn warn_unreadable_archive(archive: &Path, error: &anyhow::Error) {
+    crate::utils::warn_once(format!(
+        "Skipping unreadable Piebald usage archive {}: {error:#}",
+        archive.display()
+    ));
 }
 
 /// Open Piebald's database in read-only mode.
@@ -491,9 +498,14 @@ fn openai_protocol_sql(
     Ok((join, format!("COALESCE(({is_openai}), 0)")))
 }
 
-/// Query messages using the matching layout, retaining user messages without
-/// generation rows while excluding non-conversational context containers.
-fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<PiebaldMessage>> {
+/// Query the messages of the chats in `chat_ids`, a JSON array of native IDs, using
+/// the matching layout. Keeps user messages without generation rows while excluding
+/// non-conversational context containers.
+fn query_messages(
+    conn: &Connection,
+    layout: PiebaldLayout,
+    chat_ids: &str,
+) -> Result<Vec<PiebaldMessage>> {
     // Generation metadata is one-to-one with assistant messages, not user
     // messages. Keep the outer join and the original message timestamps so
     // migration does not change deduplication identities or streaming dates.
@@ -561,8 +573,7 @@ fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<Piebal
     let (protocol_join, openai_protocol) = openai_protocol_sql(conn, usage_table, usage)?;
     let (stable_id, legacy_join) = layout.stable_id_sql("messages", "m");
     // Unparented messages are chat or Launchpad drafts, not conversation turns.
-    // They could never join a chat below, and excluding them here keeps their
-    // NULL parent from failing the now-strict row conversion.
+    // Their NULL parent never matches a chat ID, so the filter leaves them out.
     let sql = format!(
         "SELECT CAST(m.id AS TEXT), {stable_id}, CAST(m.parent_chat_id AS TEXT), m.role,
                 {usage}.model, {usage}.input_tokens, {usage}.output_tokens,
@@ -574,7 +585,7 @@ fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<Piebal
          {protocol_join}
          {tier_joins}
          {legacy_join}
-         WHERE m.parent_chat_id IS NOT NULL {kind_filter}
+         WHERE m.parent_chat_id IN (SELECT value FROM json_each(?1)) {kind_filter}
          ORDER BY m.updated_at"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -583,7 +594,7 @@ fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<Piebal
     // `role`, `created_at`, and `updated_at` have been `NOT NULL` since Piebald's
     // initial schema. A failed conversion is therefore a schema change to surface.
     let messages = stmt
-        .query_map([], |row| {
+        .query_map([chat_ids], |row| {
             Ok(PiebaldMessage {
                 id: row.get(0)?,
                 stable_id: row.get(1)?,
@@ -606,7 +617,7 @@ fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<Piebal
     Ok(messages)
 }
 
-/// Query tool call counts per message.
+/// Query tool call counts per message of the chats in `chat_ids`, a JSON array.
 ///
 /// Returns counts by the owning message's native ID. Typed tools share one
 /// execution-context row per part; counting that row avoids enumerating subtype
@@ -615,26 +626,31 @@ fn query_messages(conn: &Connection, layout: PiebaldLayout) -> Result<Vec<Piebal
 fn query_tool_call_counts(
     conn: &Connection,
     schema: PiebaldSchema,
+    chat_ids: &str,
 ) -> Result<HashMap<String, u32>> {
     let sql = match schema {
         PiebaldSchema::Legacy => {
             "SELECT CAST(mp.parent_chat_message_id AS TEXT), COUNT(*) as tool_call_count
-             FROM message_parts mp
+             FROM messages m
+             JOIN message_parts mp ON mp.parent_chat_message_id = m.id
              JOIN message_part_tool_call tc ON tc.message_part_id = mp.id
+             WHERE m.parent_chat_id IN (SELECT value FROM json_each(?1))
              GROUP BY mp.parent_chat_message_id"
         }
         PiebaldSchema::TypedParts => {
             "SELECT CAST(mp.parent_chat_message_id AS TEXT), COUNT(*) as tool_call_count
-             FROM message_parts mp
+             FROM messages m
+             JOIN message_parts mp ON mp.parent_chat_message_id = m.id
              JOIN tool_execution_context tc ON tc.message_part_id = mp.id
              WHERE mp.part_type = 'tool'
+               AND m.parent_chat_id IN (SELECT value FROM json_each(?1))
              GROUP BY mp.parent_chat_message_id"
         }
     };
     let mut stmt = conn.prepare(sql)?;
 
     let counts = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([chat_ids], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
 
     Ok(counts)
@@ -867,21 +883,86 @@ fn deduplicate_turns(messages: Vec<ConversationMessage>) -> Vec<ConversationMess
     crate::utils::deduplicate_by_global_hash(messages)
 }
 
-/// Read every conversation turn from one Piebald database: the live `app.db`, or
-/// an archive in the same layout (see [`usage_archive_path`]).
-fn parse_database(path: &Path) -> Result<Vec<ConversationMessage>> {
+/// The state of every chat that has messages, by stable ID.
+///
+/// This reads each message's timestamp, but builds no messages, which is what
+/// makes a full load slow. `chats` has no cheaper signal: its own timestamps
+/// aren't updated while a reply streams in.
+fn session_versions(path: &Path) -> Result<HashMap<String, SessionVersion>> {
     let mut conn = open_piebald_db(path)?;
-    // Pin schema detection and all reads to one snapshot. Piebald may migrate
-    // or stream new usage while Splitrail is running; mixing snapshots could
+    let tx = conn.transaction()?;
+    let layout = PiebaldLayout::detect(&tx)?;
+    let kind_filter = match layout.parts {
+        PiebaldSchema::TypedParts => "AND message_kind = 'normal'",
+        PiebaldSchema::Legacy => "",
+    };
+    let mut stmt = tx.prepare(&format!(
+        "SELECT CAST(parent_chat_id AS TEXT), COUNT(*), MAX(updated_at) FROM messages
+         WHERE parent_chat_id IS NOT NULL {kind_filter} GROUP BY parent_chat_id"
+    ))?;
+    let mut activity: HashMap<String, (u32, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    Ok(query_chats(&tx, layout)?
+        .into_iter()
+        .filter_map(|chat| {
+            let (messages, last_change) = activity.remove(&chat.id)?;
+            // Compared as text: a timestamp that can't be parsed only costs its own
+            // message, not the chat.
+            let version = SessionVersion {
+                messages,
+                last_change,
+                name: chat.title,
+                project_path: chat.project_directory,
+            };
+            Some((chat.stable_id, version))
+        })
+        .collect())
+}
+
+/// How many chats one thread reads at a time. Small enough that a few huge chats
+/// don't leave the other threads idle, large enough that opening a connection for
+/// each group costs little.
+const CHATS_PER_READ: usize = 100;
+
+/// Read the conversation turns of one Piebald database: the live `app.db`, or an
+/// archive in the same layout (see [`usage_archive_path`]). With `only`, reads
+/// just those chats, by stable ID.
+///
+/// Building a million messages takes several seconds on one core, so groups of
+/// chats are read in parallel. A chat is always read whole by one thread.
+fn parse_database(path: &Path, only: Option<&HashSet<String>>) -> Result<Vec<ConversationMessage>> {
+    let conn = open_piebald_db(path)?;
+    let mut chats = query_chats(&conn, PiebaldLayout::detect(&conn)?)?;
+    if let Some(only) = only {
+        chats.retain(|chat| only.contains(&chat.stable_id));
+    }
+    let groups: Vec<Vec<ConversationMessage>> = chats
+        .par_chunks(CHATS_PER_READ)
+        .map(|chats| parse_chats(path, chats))
+        .collect::<Result<_>>()?;
+    let mut messages: Vec<_> = groups.into_iter().flatten().collect();
+    messages.par_sort_by_key(|message| message.date);
+    Ok(messages)
+}
+
+/// Read every turn of `chats` over a connection of its own.
+fn parse_chats(path: &Path, chats: &[PiebaldChat]) -> Result<Vec<ConversationMessage>> {
+    let ids: Vec<&str> = chats.iter().map(|chat| chat.id.as_str()).collect();
+    let ids = simd_json::to_string(&ids)?;
+    let mut conn = open_piebald_db(path)?;
+    // Pin schema detection and these chats' reads to one snapshot. Piebald may
+    // migrate or stream new usage while Splitrail is running; mixing snapshots could
     // select a dropped table or combine usage and tool counts from different turns.
+    // Other groups may see a slightly newer snapshot, which only means newer usage.
     // This is a deferred read transaction on a read-only connection, never a write.
     let tx = conn.transaction()?;
     let layout = PiebaldLayout::detect(&tx)?;
-    let chats = query_chats(&tx, layout)?;
-    let messages = query_messages(&tx, layout)?;
-    let tool_call_counts = query_tool_call_counts(&tx, layout.parts)?;
+    let messages = query_messages(&tx, layout, &ids)?;
+    let tool_call_counts = query_tool_call_counts(&tx, layout.parts, &ids)?;
     tx.commit()?;
-    Ok(convert_messages(&chats, messages, &tool_call_counts))
+    Ok(convert_messages(chats, messages, &tool_call_counts))
 }
 
 #[async_trait]
@@ -910,7 +991,7 @@ impl Analyzer for PiebaldAnalyzer {
     }
 
     fn parse_source(&self, source: &DataSource) -> Result<Vec<ConversationMessage>> {
-        let messages = parse_database(&source.path)?;
+        let messages = parse_database(&source.path, None)?;
         // Archived turns join the live database's own parse instead of arriving
         // as extra sources. The TUI caches one contribution per source file and
         // replaces it when that file changes, so duplicates are only collapsed
@@ -918,7 +999,59 @@ impl Analyzer for PiebaldAnalyzer {
         // counted twice if its archive were a separate source. For the same
         // reason the watcher only treats `app.db` itself as data: the archive is
         // rewritten right before a deletion, and the deletion changes `app.db`.
-        Ok(merge_archive(messages, &usage_archive_path(&source.path)))
+        Ok(merge_archive(
+            messages,
+            &usage_archive_path(&source.path),
+            None,
+        ))
+    }
+
+    /// Changing a chat's profile reprices its older turns only once the chat gets
+    /// another message or Splitrail restarts, because a version doesn't cover it.
+    fn load_changed_sessions(
+        &self,
+        source: &DataSource,
+        known: &HashMap<String, SessionVersion>,
+    ) -> Result<ChangedSessions> {
+        let archive = usage_archive_path(&source.path);
+        // A deleted chat lives on in the archive. Live chats go in last, so they
+        // win for a chat that's in both.
+        let mut current = HashMap::new();
+        if archive.is_file() {
+            match session_versions(&archive) {
+                Ok(archived) => current = archived,
+                Err(error) => warn_unreadable_archive(&archive, &error),
+            }
+        }
+        current.extend(session_versions(&source.path)?);
+
+        let removed = known
+            .keys()
+            .filter(|id| !current.contains_key(*id))
+            .cloned()
+            .collect();
+        current.retain(|id, version| known.get(id) != Some(version));
+        // Versions are read before messages. A message that arrives in between makes
+        // the version look old, so the next refresh rereads the chat.
+        let changed: HashSet<String> = current.keys().cloned().collect();
+        let messages = if changed.is_empty() {
+            Vec::new()
+        } else {
+            let live = parse_database(&source.path, Some(&changed))?;
+            merge_archive(live, &archive, Some(&changed))
+        };
+        // A chat that came back empty couldn't be read, because the archive is damaged
+        // or Piebald changed its IDs in between. Leave it out, so it's tried again.
+        let loaded: HashSet<&str> = messages
+            .iter()
+            .map(|message| message.conversation_hash.as_str())
+            .collect();
+        current.retain(|id, _| loaded.contains(id.as_str()));
+        Ok(ChangedSessions {
+            versions: current,
+            messages,
+            removed,
+        })
     }
 
     fn parse_sources_parallel(&self, sources: &[DataSource]) -> Vec<ConversationMessage> {
@@ -946,9 +1079,9 @@ impl Analyzer for PiebaldAnalyzer {
         path.is_file() && path.file_name().is_some_and(|n| n == "app.db")
     }
 
-    // Piebald uses SQLite database containing all sessions
+    // Piebald keeps every chat in one database and can tell which ones changed.
     fn contribution_strategy(&self) -> ContributionStrategy {
-        ContributionStrategy::MultiSession
+        ContributionStrategy::SessionDatabase
     }
 }
 

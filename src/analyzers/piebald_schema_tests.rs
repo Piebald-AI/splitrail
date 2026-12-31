@@ -747,6 +747,83 @@ fn turns_both_live_and_archived_are_counted_once() {
     assert_history(&parse_with_archive(&live));
 }
 
+/// A refresh rereads only the chats that changed, whichever way they changed.
+#[test]
+fn a_refresh_rereads_only_changed_chats() {
+    for schema in [PiebaldSchema::Legacy, PiebaldSchema::TypedParts] {
+        let (_directory, live) = fixture(schema);
+        let execute = |sql| {
+            Connection::open(&live.path)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
+        execute(
+            "INSERT INTO chats VALUES (2, 'Second', NULL, 1, '2026-05-02T12:00:00Z');
+             INSERT INTO messages (id, parent_chat_id, role, created_at, updated_at) VALUES
+                 (21, 2, 'user', '2026-05-02T12:00:00Z', '2026-05-02T12:00:00Z');",
+        );
+        // Load what changed since the last call, as (chat, message count) pairs.
+        let mut known = HashMap::new();
+        let mut refresh = || {
+            let changed = PiebaldAnalyzer::new()
+                .load_changed_sessions(&live, &known)
+                .unwrap();
+            let mut loaded: Vec<(String, usize)> = Vec::new();
+            for id in changed.versions.keys() {
+                let messages = changed.messages.iter();
+                let count = messages.filter(|m| m.conversation_hash == *id).count();
+                loaded.push((id.clone(), count));
+            }
+            known.retain(|id, _| !changed.removed.contains(id));
+            known.extend(changed.versions);
+            loaded.sort();
+            (loaded, changed.removed)
+        };
+        let chat = |id: &str, messages| vec![(id.to_string(), messages)];
+
+        assert_eq!(refresh().0, [chat("1", 4), chat("2", 1)].concat());
+        assert_eq!(refresh(), (vec![], vec![]));
+
+        execute("UPDATE messages SET updated_at = '2026-05-03T12:00:00.5Z' WHERE id = 21");
+        assert_eq!(refresh(), (chat("2", 1), vec![]));
+
+        execute("UPDATE chats SET title = 'Renamed' WHERE id = 2");
+        assert_eq!(refresh(), (chat("2", 1), vec![]));
+
+        // One bad timestamp loses that message, not the chat.
+        execute("UPDATE messages SET updated_at = 'x' WHERE id = 2");
+        assert_eq!(refresh(), (chat("1", 3), vec![]));
+
+        execute("DELETE FROM messages WHERE id IN (1, 2)");
+        assert_eq!(refresh(), (chat("1", 2), vec![]));
+
+        // Piebald archives a chat's usage before deleting it, so nothing changes.
+        archive_beside(&live, &live.path);
+        execute("DELETE FROM messages WHERE parent_chat_id = 2; DELETE FROM chats WHERE id = 2");
+        assert_eq!(refresh(), (vec![], vec![]));
+
+        let archive = usage_archive_path(&live.path);
+        std::fs::remove_file(&archive).unwrap();
+        assert_eq!(refresh(), (vec![], vec!["2".to_string()]));
+
+        // An archive whose messages can't be read is tried again once it's repaired.
+        let (_deleted_directory, deleted) = fixture(PiebaldSchema::TypedParts);
+        renumber_as_deleted_chat(&deleted);
+        archive_beside(&live, &deleted.path);
+        let repair = |sql| {
+            Connection::open(&archive)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
+        repair("ALTER TABLE tool_execution_context RENAME TO broken");
+        assert_eq!(refresh(), (vec![], vec![]));
+        repair("ALTER TABLE broken RENAME TO tool_execution_context");
+        assert_eq!(refresh(), (chat("2", 4), vec![]));
+    }
+}
+
 #[test]
 fn an_unreadable_archive_is_skipped_without_hiding_live_usage() {
     let (_live_directory, live) = fixture(PiebaldSchema::TypedParts);

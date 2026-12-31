@@ -297,52 +297,29 @@ pub fn aggregate_by_date(entries: &[ConversationMessage]) -> BTreeMap<String, Da
         }
     }
 
-    // If there are any gaps (days Claude Code wasn't run) fill them in with
-    // empty stats.  (TODO: This should be a utility.)
-    if !daily_stats.is_empty() {
-        let mut filled_stats = BTreeMap::new();
-
-        let earliest_date = daily_stats.keys().min().unwrap();
-        let today_str = chrono::Local::now()
-            .date_naive()
-            .format("%Y-%m-%d")
-            .to_string();
-        let latest_date = daily_stats.keys().max().unwrap().max(&today_str); // Either today or the highest date in data.
-
-        let start_date = match chrono::NaiveDate::parse_from_str(earliest_date, "%Y-%m-%d") {
-            Ok(date) => date,
-            Err(_) => return daily_stats, // Ignore.
-        };
-
-        let end_date = match chrono::NaiveDate::parse_from_str(latest_date, "%Y-%m-%d") {
-            Ok(date) => date,
-            Err(_) => return daily_stats, // Ignore.
-        };
-
-        // Fill in the gaps.
-        let mut current_date = start_date;
-        while current_date <= end_date {
-            let date_str = current_date.format("%Y-%m-%d").to_string();
-
-            if let Some(existing_stats) = daily_stats.get(&date_str) {
-                filled_stats.insert(date_str, existing_stats.clone());
-            } else {
-                filled_stats.insert(
-                    date_str.clone(),
-                    DailyStats {
-                        date: CompactDate::from_str(&date_str).unwrap_or_default(),
-                        ..Default::default()
-                    },
-                );
-            }
-
-            current_date += chrono::Duration::days(1);
-        }
-
-        return filled_stats;
-    }
-
+    fill_date_gaps(&mut daily_stats);
     daily_stats
+}
+
+/// Add empty stats for every day without any, from the first day to today (or to
+/// the last day, if that's later).
+pub fn fill_date_gaps(daily_stats: &mut BTreeMap<String, DailyStats>) {
+    let parse = |date: &String| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok();
+    let first = daily_stats.keys().next().and_then(parse);
+    let last = daily_stats.keys().next_back().and_then(parse);
+    let (Some(first), Some(last)) = (first, last) else {
+        return;
+    };
+    let last = last.max(Local::now().date_naive());
+    for date in first.iter_days().take_while(|date| *date <= last) {
+        let date = date.format("%Y-%m-%d").to_string();
+        daily_stats
+            .entry(date)
+            .or_insert_with_key(|date| DailyStats {
+                date: CompactDate::from_str(date).unwrap_or_default(),
+                ..Default::default()
+            });
+    }
 }
 
 /// Filters messages to only include those with zero (or near-zero) cost

@@ -200,7 +200,9 @@ impl RealtimeStatsManager {
                 }
             }
             WatcherEvent::FileDeleted(analyzer_name, path) => {
-                if self
+                if self.registry.deletion_is_unrelated(&analyzer_name, &path) {
+                    self.trigger_auto_upload_if_enabled(None).await;
+                } else if self
                     .registry
                     .requires_full_reload_for_source_change(&analyzer_name)
                 {
@@ -248,9 +250,11 @@ impl RealtimeStatsManager {
     async fn reload_single_file_incremental(&mut self, analyzer_name: &str, path: &Path) {
         // True incremental update - subtract old, add new (sync, no threadpool for single file)
         match self.registry.reload_file_incremental(analyzer_name, path) {
-            Ok(()) => {
-                self.apply_view_update(None).await;
-            }
+            Ok(true) => self.apply_view_update(None).await,
+            // Sending an unchanged view would still make the TUI rebuild every total,
+            // which takes far longer than finding out that nothing changed. An upload
+            // that had to wait still gets its next chance here.
+            Ok(false) => self.trigger_auto_upload_if_enabled(None).await,
             Err(e) => {
                 eprintln!("Error in incremental reload for {analyzer_name}: {e}");
                 // Fallback to full reload on error

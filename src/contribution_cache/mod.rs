@@ -3,7 +3,7 @@
 //! Provides memory-efficient caching strategies for different analyzer types:
 //! - [`SingleMessageContribution`]: 32 bytes for 1-message-per-file analyzers (OpenCode)
 //! - [`SingleSessionContribution`]: ~72 bytes for 1-session-per-file analyzers (most)
-//! - [`MultiSessionContribution`]: ~100+ bytes for all-in-one-file analyzers (Piebald)
+//! - [`MultiSessionContribution`]: ~100+ bytes for all-in-one-file analyzers (OpenCode SQLite)
 
 mod multi_session;
 mod single_message;
@@ -13,15 +13,16 @@ pub use multi_session::MultiSessionContribution;
 pub use single_message::SingleMessageContribution;
 pub use single_session::SingleSessionContribution;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use dashmap::DashMap;
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::analyzer::SessionVersion;
 use crate::types::{
-    AnalyzerStatsView, CompactDate, DailyStats, ModelStats, SessionPeriodAggregate, TuiStats,
-    resolve_model,
+    AnalyzerStatsView, CompactDate, DailyStats, ModelStats, SessionAggregate,
+    SessionPeriodAggregate, TuiStats, resolve_model,
 };
 
 fn single_message_model_stats(
@@ -137,9 +138,15 @@ pub enum ContributionStrategy {
     /// Uses `SingleSessionContribution` (~72 bytes per file)
     SingleSession,
 
-    /// 1 file = many sessions (e.g., Piebald with SQLite)
+    /// 1 file = many sessions (e.g., OpenCode with SQLite)
     /// Uses `MultiSessionContribution` (~100+ bytes per file)
     MultiSession,
+
+    /// Like `MultiSession`, for analyzers whose
+    /// [`load_changed_sessions`](crate::analyzer::Analyzer::load_changed_sessions)
+    /// rereads only the sessions that changed (e.g., Piebald). Caches just each
+    /// session's version: the view already holds what the session added to it.
+    SessionDatabase,
 }
 
 // ============================================================================
@@ -155,6 +162,9 @@ pub struct ContributionCache {
     single_session: DashMap<PathHash, SingleSessionContribution>,
     /// Cache for multi-session-per-file analyzers (~100+ bytes per entry)
     multi_session: DashMap<PathHash, MultiSessionContribution>,
+    /// The version of each session in the view, by session ID, for each database
+    /// using [`ContributionStrategy::SessionDatabase`]
+    pub session_versions: DashMap<PathHash, HashMap<String, SessionVersion>>,
 }
 
 impl Default for ContributionCache {
@@ -170,6 +180,7 @@ impl ContributionCache {
             single_message: DashMap::new(),
             single_session: DashMap::new(),
             multi_session: DashMap::new(),
+            session_versions: DashMap::new(),
         }
     }
 
@@ -178,6 +189,7 @@ impl ContributionCache {
         self.single_message.clear();
         self.single_session.clear();
         self.multi_session.clear();
+        self.session_versions.clear();
     }
 
     /// Shrink all caches to fit.
@@ -248,6 +260,10 @@ impl ContributionCache {
     /// Try to remove a contribution from any cache, returning which type was found.
     /// Returns None if not found in any cache.
     pub fn remove_any(&self, key: &PathHash) -> Option<RemovedContribution> {
+        // Nothing to subtract: the caller reloads the whole view when this returns
+        // None. Versions left behind would make a database that comes back look
+        // already loaded.
+        self.session_versions.remove(key);
         if let Some((_, c)) = self.single_message.remove(key) {
             return Some(RemovedContribution::SingleMessage(c));
         }
@@ -272,7 +288,53 @@ pub enum RemovedContribution {
 // AnalyzerStatsView extensions for contribution operations
 // ============================================================================
 
+/// What `session` adds to each day's stats.
+fn session_days(session: &SessionAggregate) -> impl Iterator<Item = DailyStats> {
+    session.daily.iter().map(|(date, activity)| DailyStats {
+        date: *date,
+        user_messages: activity.message_count - activity.ai_message_count,
+        ai_messages: activity.ai_message_count,
+        conversations: u32::from(*date == session.date),
+        models: activity
+            .models
+            .iter()
+            .map(|&(model, count)| (resolve_model(model).to_string(), count))
+            .collect(),
+        stats: activity.stats,
+        model_stats: activity.model_stats.clone(),
+        apps: BTreeMap::new(),
+    })
+}
+
 impl AnalyzerStatsView {
+    /// Drop the sessions whose IDs are in `stale`, then add `fresh`, keeping the
+    /// daily stats in step. A session's own daily activity says what it added, so
+    /// nothing else has to be remembered to take it out again.
+    pub fn replace_sessions(&mut self, stale: &HashSet<String>, fresh: Vec<SessionAggregate>) {
+        let (old, mut sessions): (Vec<_>, Vec<_>) = std::mem::take(&mut self.session_aggregates)
+            .into_iter()
+            .partition(|session| stale.contains(&session.session_id));
+        for day in old.iter().flat_map(session_days) {
+            // A day left empty stays, like the empty days a full load fills in.
+            if let Some(existing) = self.daily_stats.get_mut(&day.date.to_string()) {
+                *existing -= &day;
+            }
+        }
+        for day in fresh.iter().flat_map(session_days) {
+            *self
+                .daily_stats
+                .entry(day.date.to_string())
+                .or_insert_with(|| DailyStats {
+                    date: day.date,
+                    ..Default::default()
+                }) += &day;
+        }
+        sessions.extend(fresh);
+        sessions.sort_by_key(|session| session.first_timestamp);
+        self.num_conversations = sessions.len() as u64;
+        self.session_aggregates = sessions;
+    }
+
     /// Add a single-message contribution to this view.
     pub fn add_single_message_contribution(&mut self, contrib: &SingleMessageContribution) {
         // Update daily stats

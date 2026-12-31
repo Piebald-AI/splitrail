@@ -1031,6 +1031,9 @@ const APPS_COL_MAX_WIDTH: usize = 32;
 const MODELS_COL_MIN_WIDTH: usize = 6;
 const MODELS_COL_MAX_WIDTH: usize = 48;
 
+/// How long to leave between handling batches of file changes.
+const REFRESH_PAUSE: Duration = Duration::from_secs(5);
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_tui(
     stats_receiver: watch::Receiver<MultiAnalyzerStatsView>,
@@ -1055,16 +1058,20 @@ pub fn run_tui(
     let (watcher_tx, mut watcher_rx) = mpsc::unbounded_channel::<WatcherEvent>();
 
     tokio::spawn(async move {
-        // Take everything that queued up while the last batch was handled, so
-        // repeats of one file's event are handled once.
+        // Take everything that queued up since the last batch, so repeats of one
+        // file's event are handled once.
         let mut events = Vec::new();
-        while watcher_rx.recv_many(&mut events, 1024).await > 0 {
+        while watcher_rx.recv_many(&mut events, usize::MAX).await > 0 {
             drop_repeated_events(&mut events);
             for event in events.drain(..) {
                 if let Err(e) = stats_manager.handle_watcher_event(event).await {
                     eprintln!("Error handling watcher event: {e}");
                 }
             }
+            // A busy tool writes many times a second. Checking a big database and
+            // rebuilding the totals takes most of a second, so without a pause that
+            // would run nonstop.
+            tokio::time::sleep(REFRESH_PAUSE).await;
         }
         // Persist cache when TUI exits
         stats_manager.persist_cache();
