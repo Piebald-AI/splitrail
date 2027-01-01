@@ -21,4 +21,4 @@ Also check out our developer-first agentic AI experience, [Piebald](https://pieb
 
 ---
 
-© 2025 [Piebald LLC](https://piebald.ai). All rights reserved.
+© 2027 [Piebald LLC](https://piebald.ai). All rights reserved.
